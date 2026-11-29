@@ -97,7 +97,7 @@ enum DexBarMain {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         MainActor.assumeIsolated {
-            let delegate = AppDelegate()
+            let delegate = AppDelegate(model: AppModel(), resetCreditDisclosure: ResetCreditDisclosure())
             Retainer.delegate = delegate
             application.delegate = delegate
         }
@@ -192,6 +192,7 @@ enum DexBarMain {
         render(
             view: PopoverView(
                 model: model,
+                resetCreditDisclosure: ResetCreditDisclosure(isExpanded: state == "reset-credits-expanded"),
                 openSettings: {},
                 openSignIn: {},
                 quit: {},
@@ -252,6 +253,9 @@ enum DexBarMain {
         } else {
             supplementary = []
         }
+        let resetCreditExpirations = state.hasPrefix("reset-credits")
+            ? [3.0, 14.0, 27.0].map { ResetCreditExpiry(expiresAt: now.addingTimeInterval($0 * 86_400)) }
+            : []
         return UsageSnapshot(
             weekly: weekly,
             supplementary: supplementary,
@@ -259,8 +263,10 @@ enum DexBarMain {
             serviceTier: .fast,
             credits: state.hasPrefix("credits")
                 ? UsageCredits(hasCredits: true, unlimited: state == "credits-unlimited", balance: state == "credits-empty" ? "0" : "62123.456789")
-                : UsageCredits(hasCredits: false, unlimited: false, balance: "0"),
-            resetCreditsAvailable: 0,
+                : UsageCredits(hasCredits: !resetCreditExpirations.isEmpty, unlimited: false,
+                    balance: resetCreditExpirations.isEmpty ? "0" : "1250"),
+            resetCreditsAvailable: resetCreditExpirations.count,
+            resetCreditExpirations: resetCreditExpirations,
             fetchedAt: state == "stale" || state == "credits-stale" ? now.addingTimeInterval(-720) : now,
             accountID: state.hasPrefix("rollover") ? "test-account" : nil
         )

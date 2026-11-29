@@ -6,6 +6,7 @@ struct PopoverView: View {
     private static let minimumHistoryContentHeight: CGFloat = 102
 
     @ObservedObject var model: AppModel
+    @ObservedObject private var resetCreditDisclosure: ResetCreditDisclosure
     @ObservedObject private var prefs = Preferences.shared
     let openSettings: () -> Void
     let openSignIn: () -> Void
@@ -19,6 +20,7 @@ struct PopoverView: View {
 
     init(
         model: AppModel,
+        resetCreditDisclosure: ResetCreditDisclosure,
         openSettings: @escaping () -> Void,
         openSignIn: @escaping () -> Void,
         quit: @escaping () -> Void,
@@ -26,6 +28,7 @@ struct PopoverView: View {
         initialHistoryWindowIndex: Int = 0
     ) {
         self.model = model
+        self.resetCreditDisclosure = resetCreditDisclosure
         self.openSettings = openSettings
         self.openSignIn = openSignIn
         self.quit = quit
@@ -46,6 +49,11 @@ struct PopoverView: View {
         .onDisappear { isShowingHistory = false }
         .onChange(of: model.snapshot?.weekly.id) { _, newValue in
             if newValue == nil { isShowingHistory = false }
+        }
+        .onChange(of: model.snapshot.map { ResetCreditAvailability(snapshot: $0, now: now).count } ?? 0) { _, count in
+            if count == 0, resetCreditDisclosure.isExpanded {
+                resetCreditDisclosure.isExpanded = false
+            }
         }
     }
 
@@ -183,29 +191,7 @@ struct PopoverView: View {
                 .padding(14)
                 .frame(maxWidth: .infinity)
 
-                if let credits = snapshot.credits,
-                   credits.isWorthShowing || model.creditForecast == .depleted {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Label("Usage credits", systemImage: "wallet.bifold")
-                            Spacer()
-                            Text(credits.displayBalance())
-                                .fontWeight(.medium)
-                                .monospacedDigit()
-                        }
-                        if !credits.unlimited, let label = creditForecastLabel {
-                            Text(label)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .help("Starts after one hour of recorded spending and updates with each reading, blending overall spending with the last 24 hours as history grows. Preliminary until 24 hours of spending history. Assumes similar usage and no credit expiry. Top-ups, account or plan changes, and gaps over a day restart the estimate.")
-                        }
-                    }
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                }
+                creditsSection(snapshot)
             }
         } else {
             switch model.state {
@@ -238,6 +224,93 @@ struct PopoverView: View {
                 EmptyView()
             }
         }
+    }
+
+    @ViewBuilder
+    private func creditsSection(_ snapshot: UsageSnapshot) -> some View {
+        let usageCredits = snapshot.credits.flatMap { credits in
+            credits.isWorthShowing || model.creditForecast == .depleted ? credits : nil
+        }
+        let resets = ResetCreditAvailability(snapshot: snapshot, now: now)
+        if usageCredits != nil || resets.count > 0 {
+            Divider()
+            VStack(spacing: 0) {
+                if let credits = usageCredits {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Label("Usage credits", systemImage: "wallet.bifold")
+                            Spacer()
+                            Text(credits.displayBalance())
+                                .fontWeight(.medium)
+                                .monospacedDigit()
+                        }
+                        if !credits.unlimited, let label = creditForecastLabel {
+                            Text(label)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help("Starts after one hour of recorded spending and updates with each reading, blending overall spending with the last 24 hours as history grows. Preliminary until 24 hours of spending history. Assumes similar usage and no credit expiry. Top-ups, account or plan changes, and gaps over a day restart the estimate.")
+                        }
+                    }
+                    .padding(.vertical, 10)
+                }
+                if resets.count > 0 {
+                    if usageCredits != nil { Divider() }
+                    resetCreditsRow(resets)
+                    if resetCreditDisclosure.isExpanded {
+                        ResetCreditDetails(resets: resets)
+                            .padding(.leading, 20)
+                            .padding(.bottom, 10)
+                    }
+                }
+            }
+            .font(.system(size: 11))
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func resetCreditsRow(_ resets: ResetCreditAvailability) -> some View {
+        let subtitle: String
+        if let next = resets.expirations.first {
+            let date = next.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+            let time = next.formatted(.dateTime.hour().minute())
+            subtitle = resets.countWithUnknownExpiry == 0
+                ? "Next expiry \(date) · \(time)"
+                : "Next known expiry \(date) · \(time)"
+        } else {
+            subtitle = resets.countWithUnknownExpiry == 0 ? "No expiry" : "Expiry unavailable"
+        }
+        let isExpanded = resetCreditDisclosure.isExpanded
+        return Button {
+            resetCreditDisclosure.isExpanded.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "clock")
+                    .foregroundStyle(resets.expirations.isEmpty ? Color.secondary : Color.orange)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Reset credits").fontWeight(.medium)
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Text(resets.count, format: .number).monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("r", modifiers: [])
+        .accessibilityLabel("Reset credits, \(resets.count) available")
+        .accessibilityValue(isExpanded ? "Expanded. \(subtitle)" : "Collapsed. \(subtitle)")
+        .help(isExpanded ? "Hide reset credit expiries (R)" : "Show reset credit expiries (R)")
+        .accessibilityHint(isExpanded ? "Hides expiry details. Shortcut: R." : "Shows expiry details below. Shortcut: R.")
+        .mouseOnlyPopoverControl()
     }
 
     private var footer: some View {

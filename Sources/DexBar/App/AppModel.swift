@@ -29,11 +29,12 @@ final class AppModel: ObservableObject {
     var state: LoadState { presentation.state }
 
     var onChange: (() -> Void)?
-    let notifier = Notifier()
+    let notifier: Notifier
 
-    private let client: CodexAppServerClient
+    private let fetchUsage: @MainActor () async throws -> UsageSnapshot
     private let projectionStore: ProjectionStore
     private let historyWorker: UsageHistoryWorker
+    private var wakeRefreshPending = false
     private var usesPreviewProjection = false
     private var isPreparingReading = false
     private var timeZoneObserver: AnyCancellable?
@@ -41,14 +42,29 @@ final class AppModel: ObservableObject {
     private var historyGeneration = 0
     private var historyClearError: String?
 
-    init(
+    convenience init(
         client: CodexAppServerClient = CodexAppServerClient(),
         projectionStore: ProjectionStore? = nil,
         usageHistoryStore: UsageHistoryStore? = nil
     ) {
-        self.client = client
+        self.init(
+            fetchUsage: { try await client.fetch() },
+            projectionStore: projectionStore,
+            usageHistoryStore: usageHistoryStore,
+            notifier: Notifier()
+        )
+    }
+
+    init(
+        fetchUsage: @escaping @MainActor () async throws -> UsageSnapshot,
+        projectionStore: ProjectionStore?,
+        usageHistoryStore: UsageHistoryStore?,
+        notifier: Notifier
+    ) {
+        self.fetchUsage = fetchUsage
         self.projectionStore = projectionStore ?? ProjectionStore()
         self.historyWorker = UsageHistoryWorker(store: usageHistoryStore)
+        self.notifier = notifier
         timeZoneObserver = NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -92,8 +108,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refresh() async {
-        guard !isRefreshing else { return }
+    func refresh(queueIfBusy: Bool = false) async {
+        guard !isRefreshing else {
+            if queueIfBusy { wakeRefreshPending = true }
+            return
+        }
         isRefreshing = true
         onChange?()
         defer {
@@ -101,10 +120,16 @@ final class AppModel: ObservableObject {
             onChange?()
         }
 
+        repeat {
+            wakeRefreshPending = false
+            await refreshUsage()
+        } while wakeRefreshPending
+    }
+
+    private func refreshUsage() async {
         do {
-            let fresh = try await client.fetch()
+            let fresh = try await fetchUsage()
             isPreparingReading = true
-            defer { isPreparingReading = false }
             historyRevision += 1
             var revision = historyRevision
             let generation = historyGeneration
@@ -117,6 +142,7 @@ final class AppModel: ObservableObject {
                 windows = await historyWorker.presentation(for: fresh.weekly.id,
                     calendar: Calendar.current, generation: generation)
             }
+            isPreparingReading = false
             // Keep the last complete reading visible until its replacement is ready.
             if historyGeneration == generation {
                 projectionStore.record(fresh)
@@ -128,6 +154,7 @@ final class AppModel: ObservableObject {
                 presentation = Presentation(snapshot: fresh, state: historyClearError.map(LoadState.stale) ?? .ok)
             }
             notifier.evaluate(snapshot: fresh, projection: weeklyProjection)
+            await notifier.evaluateResetCreditReminders(snapshot: fresh)
         } catch let error as CodexClientError {
             switch error {
             case .cliUnavailable:

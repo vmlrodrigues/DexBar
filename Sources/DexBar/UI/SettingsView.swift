@@ -246,7 +246,7 @@ struct SettingsView: View {
     private var alerts: some View {
         VStack(alignment: .leading, spacing: 12) {
             group {
-                Toggle("Warn before I run out", isOn: $prefs.notificationsEnabled)
+                Toggle("Send notifications", isOn: $prefs.notificationsEnabled)
                     .onChange(of: prefs.notificationsEnabled) { _, enabled in
                         guard enabled else { return }
                         model.notifier.requestAuthorization()
@@ -262,6 +262,9 @@ struct SettingsView: View {
                 }
             }
             Text("Each threshold fires once per crossing and resets with the usage window.")
+                .font(Typography.detail)
+                .foregroundStyle(.secondary)
+            Text("DexBar reminds you about 12 hours before a reset credit expires. Reminders due between 9 pm and 8 am move to 6 pm the evening before.")
                 .font(Typography.detail)
                 .foregroundStyle(.secondary)
         }

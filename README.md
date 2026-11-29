@@ -24,9 +24,8 @@ SwiftUI and AppKit, contains no web view, and stays out of the Dock. The normal 
 deliberately quiet: weekly usage remains primary, while shorter or model-specific limits
 surface only when Codex reports that they matter.
 
-Version **0.3.1** adds **Show forecast range** in **Settings → Menu Bar**. Turn it off for a
-compact meter that shows the main forecast.
-See the [0.3.1 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.3.1).
+Version **0.4.0** shows when your Codex reset credits expire and can remind you before
+you lose them. [0.4.0 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.4.0)
 
 <p align="center">
   <a href="Docs/DexBar-current.png"><img src="Docs/DexBar-current.png" width="600" alt="DexBar showing the minimal weekly usage view"></a>
@@ -92,7 +91,7 @@ Daily totals use these markers:
   <a href="Docs/DexBar-history-current.png"><img src="Docs/DexBar-history-current.png" width="600" alt="DexBar daily history showing the current usage week"></a>
 </p>
 
-<p align="center"><sub>The current usage week, with future days left visible.</sub></p>
+<p align="center"><sub>The current usage week, with its local time zone and future days visible.</sub></p>
 
 If OpenAI starts a new allowance before the advertised reset, DexBar closes the previous window
 at the reported boundary when known, or the first observed replacement otherwise, and marks
@@ -161,6 +160,27 @@ Failed refreshes retain a clearly labelled last estimate rather than counting do
 data. Balance decreases may include expirations or adjustments: the service does not provide
 a spending ledger, so the forecast assumes similar usage and no credit expiry.
 
+## Reset credits
+
+The **Reset credits** row shows how many Codex allowance resets are
+available and the closest known expiry. It appears below **Usage credits** when the spending
+balance is visible. Click the row or press **R** in the weekly popover to show the exact times,
+including seconds and the local time zone. Use the same control to collapse the list.
+
+<p align="center">
+  <a href="Docs/DexBar-reset-credits-expanded.png"><img src="Docs/DexBar-reset-credits-expanded.png" width="600" alt="The expanded Reset credits row lists three expiry dates with exact times and the local time zone"></a>
+</p>
+
+<p align="center"><sub>Expanded reset credits, using sample data.</sub></p>
+
+Enable notifications in **Settings → Alerts** for reminders about 12 hours before expiry.
+Quiet hours run from 9 pm to 8 am in your Mac’s local time. A reminder due during quiet
+hours moves to 6 pm before that quiet period. Reminders due just before 9 pm can also move
+earlier to allow time for the next refresh. If DexBar misses the evening reminder, it can
+notify you on the next successful daytime refresh while the credit is available. The alert
+includes the expiry time zone. DexBar must be running and have permission to send macOS
+notifications.
+
 ## Other features
 
 - Adaptive refresh: every minute during recent Codex activity or at 80% usage and above,
@@ -196,6 +216,8 @@ version after that checkpoint start fresh forecast evidence on the next successf
 Credit balances and UTC observation times are retained for eight days in `credit-history.json`,
 with a SHA-256 account-and-plan hash to separate forecasts without storing the raw account ID.
 Credit history is recorded only while the service provides an account identity.
+DexBar saves reset credit reminder expiry times and hashed identifiers in local
+preferences to avoid repeating an alert after a relaunch.
 
 The former `usage-history.json` is migrated automatically, with an untouched backup in the same
 directory. The new filename protects UTC history if an older DexBar is launched accidentally.

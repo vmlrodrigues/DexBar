@@ -38,8 +38,8 @@ struct OnboardingView: View {
 
             Toggle(isOn: $prefs.notificationsEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Warn me before I run out")
-                    Text("Notifications at 80%, 95%, and when the weekly projection crosses the limit.")
+                    Text("Send notifications")
+                    Text("Get usage alerts and reminders before reset credits expire.")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }

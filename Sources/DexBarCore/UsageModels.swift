@@ -106,6 +106,16 @@ public enum UsageServiceTier: String, Codable, Equatable, Sendable {
     }
 }
 
+public struct ResetCreditExpiry: Equatable, Sendable {
+    public let expiresAt: Date
+    public let creditID: String?
+
+    public init(expiresAt: Date, creditID: String? = nil) {
+        self.expiresAt = expiresAt
+        self.creditID = creditID
+    }
+}
+
 public struct UsageSnapshot: Equatable, Sendable {
     public let weekly: UsageWindow
     public let supplementary: [UsageWindow]
@@ -113,6 +123,9 @@ public struct UsageSnapshot: Equatable, Sendable {
     public let serviceTier: UsageServiceTier?
     public let credits: UsageCredits?
     public let resetCreditsAvailable: Int
+    public let resetCreditCountIsKnown: Bool
+    public let resetCreditExpirations: [ResetCreditExpiry]
+    public let resetCreditsWithoutExpiration: Int
     public let fetchedAt: Date
     public let accountID: String?
 
@@ -123,6 +136,9 @@ public struct UsageSnapshot: Equatable, Sendable {
         serviceTier: UsageServiceTier? = nil,
         credits: UsageCredits?,
         resetCreditsAvailable: Int,
+        resetCreditCountIsKnown: Bool = true,
+        resetCreditExpirations: [ResetCreditExpiry] = [],
+        resetCreditsWithoutExpiration: Int = 0,
         fetchedAt: Date,
         accountID: String? = nil
     ) {
@@ -131,7 +147,17 @@ public struct UsageSnapshot: Equatable, Sendable {
         self.planType = planType
         self.serviceTier = serviceTier
         self.credits = credits
-        self.resetCreditsAvailable = resetCreditsAvailable
+        let available = max(0, resetCreditsAvailable)
+        let withoutExpiration = max(0, resetCreditsWithoutExpiration)
+        self.resetCreditsAvailable = available
+        self.resetCreditCountIsKnown = resetCreditCountIsKnown && resetCreditsAvailable >= 0
+        if withoutExpiration <= available, resetCreditExpirations.count <= available - withoutExpiration {
+            self.resetCreditExpirations = resetCreditExpirations.sorted { $0.expiresAt < $1.expiresAt }
+            self.resetCreditsWithoutExpiration = withoutExpiration
+        } else {
+            self.resetCreditExpirations = []
+            self.resetCreditsWithoutExpiration = 0
+        }
         self.fetchedAt = fetchedAt
         self.accountID = accountID
     }
@@ -175,7 +201,84 @@ struct AppServerRateLimitBucket: Decodable {
 }
 
 struct AppServerResetCredits: Decodable {
-    let availableCount: Int
+    private enum CodingKeys: String, CodingKey {
+        case availableCount
+        case credits
+    }
+
+    private enum CreditKeys: String, CodingKey {
+        case id
+        case status
+        case expiresAt
+    }
+
+    private enum Expiration: Equatable {
+        case at(Int64)
+        case never
+        case unknown
+    }
+
+    private(set) var availableCount: Int?
+    private(set) var expirations: [ResetCreditExpiry] = []
+    private(set) var withoutExpiration = 0
+
+    init(from decoder: Decoder) throws {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self),
+              let count = try? container.decode(Int.self, forKey: .availableCount), count >= 0
+        else { return }
+        availableCount = count
+
+        // Older servers can return a count without details. A malformed detail
+        // can leave an expiry unknown without making weekly usage unavailable.
+        guard var credits = try? container.nestedUnkeyedContainer(forKey: .credits) else { return }
+        var decodedCredits: [(id: String?, expiration: Expiration)] = []
+        var indicesByID: [String: Int] = [:]
+        while !credits.isAtEnd {
+            guard let entry = try? credits.superDecoder() else { break }
+            guard let credit = try? entry.container(keyedBy: CreditKeys.self),
+                  (try? credit.decode(String.self, forKey: .status)) == "available" else { continue }
+
+            let expiration: Expiration
+            if let timestamp = try? credit.decode(Int64.self, forKey: .expiresAt) {
+                expiration = .at(timestamp)
+            } else {
+                expiration = (try? credit.decodeNil(forKey: .expiresAt)) == true ? .never : .unknown
+            }
+
+            let creditID = (try? credit.decode(String.self, forKey: .id)).flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            }
+            if let creditID {
+                if let index = indicesByID[creditID] {
+                    if decodedCredits[index].expiration != expiration {
+                        decodedCredits[index].expiration = .unknown
+                    }
+                    continue
+                }
+                indicesByID[creditID] = decodedCredits.count
+            }
+            // The summary and details disagree, so no individual expiry is reliable.
+            guard decodedCredits.count < count else {
+                if count == 0 { availableCount = nil }
+                return
+            }
+            decodedCredits.append((creditID, expiration))
+        }
+
+        for (creditID, expiration) in decodedCredits {
+            switch expiration {
+            case let .at(timestamp):
+                expirations.append(ResetCreditExpiry(
+                    expiresAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+                    creditID: creditID
+                ))
+            case .never:
+                withoutExpiration += 1
+            case .unknown:
+                break
+            }
+        }
+    }
 }
 
 struct AppServerRateLimitsPayload: Decodable {
@@ -260,6 +363,9 @@ enum UsageMapper {
             serviceTier: serviceTier,
             credits: credits,
             resetCreditsAvailable: payload.rateLimitResetCredits?.availableCount ?? 0,
+            resetCreditCountIsKnown: payload.rateLimitResetCredits?.availableCount != nil,
+            resetCreditExpirations: payload.rateLimitResetCredits?.expirations ?? [],
+            resetCreditsWithoutExpiration: payload.rateLimitResetCredits?.withoutExpiration ?? 0,
             fetchedAt: now,
             accountID: payload.accountId
         )
