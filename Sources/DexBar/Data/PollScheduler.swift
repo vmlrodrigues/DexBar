@@ -3,7 +3,8 @@ import Foundation
 @MainActor
 final class PollScheduler {
     private var timer: DispatchSourceTimer?
-    private var scheduledInterval: TimeInterval?
+    private(set) var scheduledDeadline: DispatchTime?
+    private var timerGeneration = 0
     private var suspended = false
     private let poll: () async -> Void
 
@@ -21,37 +22,44 @@ final class PollScheduler {
         return 5 * 60
     }
 
-    func reschedule() {
-        let wanted = Self.interval(idleFor: idleFor(), worstPercent: worstPercent())
-        if timer != nil, scheduledInterval == wanted { return }
-
-        timer?.cancel()
-        timer = nil
-        scheduledInterval = wanted
+    func reschedule(now: DispatchTime = .now()) {
         guard !suspended else { return }
+        let wanted = Self.interval(idleFor: idleFor(), worstPercent: worstPercent())
+        let deadline = now + wanted
+
+        // Keep an earlier timer even if its deadline has passed and it is still
+        // pending within Dispatch's leeway. Only a shorter interval can replace
+        // it with an earlier deadline, and that interval also has less leeway.
+        if let scheduledDeadline, scheduledDeadline <= deadline { return }
+        timer?.cancel()
+        timerGeneration &+= 1
+        let generation = timerGeneration
 
         let source = DispatchSource.makeTimerSource(queue: .main)
         source.schedule(
-            deadline: .now() + wanted,
+            deadline: deadline,
             leeway: .seconds(max(5, Int(wanted / 4)))
         )
         source.setEventHandler { [weak self] in
-            guard let self else { return }
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self, self.timerGeneration == generation else { return }
                 self.timer = nil
+                self.scheduledDeadline = nil
                 await self.poll()
                 self.reschedule()
             }
         }
-        source.resume()
         timer = source
+        scheduledDeadline = deadline
+        source.resume()
     }
 
     func suspend() {
         suspended = true
+        timerGeneration &+= 1
         timer?.cancel()
         timer = nil
-        scheduledInterval = nil
+        scheduledDeadline = nil
     }
 
     func resume() {

@@ -11,7 +11,8 @@ final class EscapeClosableWindow: NSWindow {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let model = AppModel()
+    private let model: AppModel
+    private let resetCreditDisclosure: ResetCreditDisclosure
     private let updater = UpdaterController()
     private var statusItem: StatusItemController!
     private var scheduler: PollScheduler!
@@ -26,8 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appliedHotKey: HotKeyBinding?
     private var cancellables = Set<AnyCancellable>()
 
+    init(model: AppModel, resetCreditDisclosure: ResetCreditDisclosure) {
+        self.model = model
+        self.resetCreditDisclosure = resetCreditDisclosure
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
 
         statusItem = StatusItemController(model: model)
         statusItem.onClick = { [weak self] in self?.togglePopover() }
@@ -125,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         Task { await model.refresh() }
-        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        model.notifier.clearUsageNotifications()
     }
 
     private func applyHotKey() {
@@ -164,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makePopover() -> NSPopover {
         let view = PopoverView(
             model: model,
+            resetCreditDisclosure: resetCreditDisclosure,
             openSettings: { [weak self] in
                 self?.popover?.performClose(nil)
                 self?.showSettings()
@@ -250,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.scheduler.resume()
-                Task { await self?.model.refresh() }
+                Task { await self?.model.refresh(queueIfBusy: true) }
             }
         }
     }
@@ -305,6 +315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
+        if resetCreditDisclosure.isExpanded {
+            resetCreditDisclosure.isExpanded = false
+        }
         popoverTeardown?.cancel()
         let teardown = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -327,5 +340,15 @@ extension AppDelegate: NSWindowDelegate {
         guard let window = notification.object as? NSWindow else { return }
         if window === settingsWindow { settingsWindow = nil }
         if window === onboardingWindow { onboardingWindow = nil }
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        guard notification.request.identifier.hasPrefix(Notifier.resetCreditReminderPrefix) else { return [] }
+        return [.banner, .list, .sound]
     }
 }
