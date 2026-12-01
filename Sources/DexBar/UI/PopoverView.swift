@@ -270,16 +270,7 @@ struct PopoverView: View {
     }
 
     private func resetCreditsRow(_ resets: ResetCreditAvailability) -> some View {
-        let subtitle: String
-        if let next = resets.expirations.first {
-            let date = next.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
-            let time = next.formatted(.dateTime.hour().minute())
-            subtitle = resets.countWithUnknownExpiry == 0
-                ? "Next expiry \(date) · \(time)"
-                : "Next known expiry \(date) · \(time)"
-        } else {
-            subtitle = resets.countWithUnknownExpiry == 0 ? "No expiry" : "Expiry unavailable"
-        }
+        let subtitle = resets.expirySummary(relativeTo: now)
         let isExpanded = resetCreditDisclosure.isExpanded
         return Button {
             resetCreditDisclosure.isExpanded.toggle()
@@ -293,6 +284,7 @@ struct PopoverView: View {
                     Text(subtitle)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 Text(resets.count, format: .number).monospacedDigit()

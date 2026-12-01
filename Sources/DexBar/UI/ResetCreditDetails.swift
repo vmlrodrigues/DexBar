@@ -26,6 +26,14 @@ struct ResetCreditAvailability {
     var countWithUnknownExpiry: Int {
         count - expirations.count - countWithoutExpiry
     }
+
+    func expirySummary(relativeTo now: Date) -> String {
+        guard let next = expirations.first else {
+            return countWithUnknownExpiry == 0 ? "No expiry" : "Expiry unavailable"
+        }
+        let prefix = countWithUnknownExpiry == 0 ? "Next expiry" : "Next known expiry"
+        return "\(prefix) \(resetTimingDescription(next, relativeTo: now))"
+    }
 }
 
 struct ResetCreditDetails: View {
