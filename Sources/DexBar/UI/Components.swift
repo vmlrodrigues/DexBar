@@ -66,7 +66,7 @@ struct UsageWindowRow: View {
             }
             UsageMeter(window: window, projection: projection, showsForecastRange: showsForecastRange)
             HStack(spacing: 4) {
-                Text("Resets \(resetDescription(window.resetsAt, relativeTo: now)) · in \(shortDuration(window.resetsAt.timeIntervalSince(now)))")
+                Text("Resets \(resetTimingDescription(window.resetsAt, relativeTo: now))")
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if historyHint {

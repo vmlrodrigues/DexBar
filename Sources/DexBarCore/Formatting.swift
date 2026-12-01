@@ -39,6 +39,10 @@ public func resetDescription(_ date: Date, relativeTo now: Date = Date()) -> Str
     return "\(formatter.string(from: date)) \(time)"
 }
 
+public func resetTimingDescription(_ date: Date, relativeTo now: Date) -> String {
+    "\(resetDescription(date, relativeTo: now)) · in \(shortDuration(date.timeIntervalSince(now)))"
+}
+
 public func displayPlan(_ raw: String?) -> String? {
     guard let raw, !raw.isEmpty else { return nil }
     return raw.replacingOccurrences(of: "_", with: " ")

@@ -24,8 +24,8 @@ SwiftUI and AppKit, contains no web view, and stays out of the Dock. The normal 
 deliberately quiet: weekly usage remains primary, while shorter or model-specific limits
 surface only when Codex reports that they matter.
 
-Version **0.4.0** shows when your Codex reset credits expire and can remind you before
-you lose them. [0.4.0 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.4.0)
+Version **0.4.1** adds a countdown to the next Codex reset credit expiry.
+[0.4.1 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.4.1)
 
 <p align="center">
   <a href="Docs/DexBar-current.png"><img src="Docs/DexBar-current.png" width="600" alt="DexBar showing the minimal weekly usage view"></a>
@@ -162,13 +162,13 @@ a spending ledger, so the forecast assumes similar usage and no credit expiry.
 
 ## Reset credits
 
-The **Reset credits** row shows how many Codex allowance resets are
-available and the closest known expiry. It appears below **Usage credits** when the spending
+The **Reset credits** row shows how many Codex allowance resets are available, the closest
+known expiry, and how much time is left. It appears below **Usage credits** when the spending
 balance is visible. Click the row or press **R** in the weekly popover to show the exact times,
 including seconds and the local time zone. Use the same control to collapse the list.
 
 <p align="center">
-  <a href="Docs/DexBar-reset-credits-expanded.png"><img src="Docs/DexBar-reset-credits-expanded.png" width="600" alt="The expanded Reset credits row lists three expiry dates with exact times and the local time zone"></a>
+  <a href="Docs/DexBar-reset-credits-expanded.png"><img src="Docs/DexBar-reset-credits-expanded.png" width="600" alt="Reset credits showing the next expiry countdown and a list of three exact expiry times"></a>
 </p>
 
 <p align="center"><sub>Expanded reset credits, using sample data.</sub></p>

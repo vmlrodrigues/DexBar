@@ -37,6 +37,37 @@ final class ResetCreditAvailabilityTests: XCTestCase {
         XCTAssertEqual(resets.countWithoutExpiry, 1)
     }
 
+    func testNextExpiryShowsTheSameCountdownAsTheWeeklyWindow() {
+        let expiry = now.addingTimeInterval(3 * 86_400 + 12 * 3_600)
+        let creditReading = snapshot(count: 1, expirations: [expiry], withoutExpiry: 0)
+
+        for (time, remaining) in [(now, "3d 12h"), (now.addingTimeInterval(3_600), "3d 11h")] {
+            let resets = ResetCreditAvailability(snapshot: creditReading, now: time)
+            let date = resetDescription(expiry, relativeTo: time)
+            XCTAssertEqual(resets.expirySummary(relativeTo: time), "Next expiry \(date) · in \(remaining)")
+        }
+    }
+
+    func testExpirySummaryDistinguishesKnownUnknownAndNonexpiringCredits() {
+        let expiry = now.addingTimeInterval(900)
+        let mixed = ResetCreditAvailability(
+            snapshot: snapshot(count: 2, expirations: [expiry], withoutExpiry: 0), now: now
+        )
+        let unknown = ResetCreditAvailability(
+            snapshot: snapshot(count: 1, expirations: [], withoutExpiry: 0), now: now
+        )
+        let nonexpiring = ResetCreditAvailability(
+            snapshot: snapshot(count: 1, expirations: [], withoutExpiry: 1), now: now
+        )
+
+        XCTAssertEqual(
+            mixed.expirySummary(relativeTo: now),
+            "Next known expiry \(resetDescription(expiry, relativeTo: now)) · in 15m"
+        )
+        XCTAssertEqual(unknown.expirySummary(relativeTo: now), "Expiry unavailable")
+        XCTAssertEqual(nonexpiring.expirySummary(relativeTo: now), "No expiry")
+    }
+
     func testExactExpiryPadsMinutesAndSecondsInTheLocalTimeZone() throws {
         let sydney = try XCTUnwrap(TimeZone(identifier: "Australia/Sydney"))
         let style = ResetCreditDetails.expiryTimeStyle(in: sydney).locale(Locale(identifier: "en_AU"))
