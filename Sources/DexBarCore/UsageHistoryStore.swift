@@ -11,6 +11,10 @@ struct UsageHistoryReading: Codable, Equatable, Sendable {
     let durationMinutes: Int
     let cycleStartedAt: Date
     let cycleStartKnown: Bool
+    // Legacy readings and projection samples have no confirmation information.
+    var generalLimitStatus: GeneralLimitStatus?
+    // A different account or plan can have the same reset and a similar balance.
+    var startsNewScope: Bool?
 }
 
 public final class UsageHistoryStore {
@@ -25,6 +29,9 @@ public final class UsageHistoryStore {
         var projectionIdentity: String?
         var projectionHistorySince: Date?
         var projectionIdentityUnavailable: Bool?
+        // Only the last confirmed general windows, never a balance or account ID.
+        var generalLimitWindows: [GeneralLimitWindow]?
+        var limitHistorySince: Date?
     }
 
     /// Older schema-2 writers discard unfamiliar inline fields. Keep the scope
@@ -159,11 +166,37 @@ public final class UsageHistoryStore {
     }
 
     public func record(_ snapshot: UsageSnapshot) {
+        _ = recordAndResolve(snapshot)
+    }
+
+    /// Resolve a poll once so the menu, popover and daily history agree even
+    /// when a subsequent response omits permission or the app has relaunched.
+    func recordAndResolve(_ reading: UsageSnapshot) -> UsageSnapshot {
+        var snapshot = reading
         let previousLatest = document.readings.map(\.timestamp).max()
-        guard ingest(window: snapshot.weekly, at: snapshot.fetchedAt) else { return }
-        updateProjectionIdentity(snapshot, previousLatest: previousLatest)
+        let identity = Self.projectionIdentity(for: snapshot)
+        let sameIdentity = identity != nil && identity == document.projectionIdentity
+            && document.projectionIdentityUnavailable != true
+        let trusted = sameIdentity && !forecastScopeBlocked && !forecastScopeNeedsFreshBaseline
+            && forecastScopeError == nil && (previousLatest ?? .distantPast) < snapshot.fetchedAt
+        let cutoff = max(document.projectionHistorySince ?? .distantPast, document.limitHistorySince ?? .distantPast)
+        if trusted, let previousLatest, previousLatest >= cutoff, let prior = document.generalLimitWindows {
+            snapshot.resolveGeneralLimit(previous: prior)
+        }
+        let changed = identity != nil && document.projectionIdentity != nil && !sameIdentity
+        guard ingest(window: snapshot.weekly, at: snapshot.fetchedAt, newIdentity: changed,
+                     repairSince: trusted ? cutoff : nil) else { return reading }
+        if !trusted {
+            // Unscoped history can inform forecasts but later polls cannot
+            // retroactively assign its final point to this account.
+            document.limitHistorySince = snapshot.fetchedAt
+        }
+        document.generalLimitWindows = identity != nil && !snapshot.generalLimitWindows.isEmpty
+            ? snapshot.generalLimitWindows : nil
+        updateProjectionIdentity(identity, at: snapshot.fetchedAt, previousLatest: previousLatest)
         trim(relativeTo: snapshot.fetchedAt)
         persist()
+        return snapshot
     }
 
     /// Weekly forecasts share the daily view's canonical UTC allowance identity.
@@ -205,13 +238,12 @@ public final class UsageHistoryStore {
         return data.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
     }
 
-    private func updateProjectionIdentity(_ snapshot: UsageSnapshot, previousLatest: Date?) {
-        let identity = Self.projectionIdentity(for: snapshot)
+    private func updateProjectionIdentity(_ identity: String?, at timestamp: Date, previousLatest: Date?) {
         // A poll can be fresh for a newly selected bucket while the clock is
         // behind another bucket's old observations. Exclude every prior-scope
         // reading, including those whose timestamps are still in the future.
         let cutoff: Date
-        if let previousLatest, previousLatest >= snapshot.fetchedAt {
+        if let previousLatest, previousLatest >= timestamp {
             // The persisted Unix epoch can have a larger ULP than Date's reference
             // epoch. Advance both so JSON round trips retain a strict exclusion.
             cutoff = max(
@@ -219,7 +251,7 @@ public final class UsageHistoryStore {
                 Date(timeIntervalSince1970: previousLatest.timeIntervalSince1970.nextUp)
             )
         } else {
-            cutoff = snapshot.fetchedAt
+            cutoff = timestamp
         }
         // An older writer may have appended observations after the durable
         // checkpoint. Only a new accepted identified/unknown reading can bind
@@ -255,7 +287,7 @@ public final class UsageHistoryStore {
                 usedPercent: sample.usedPercent, durationMinutes: window.durationMinutes,
                 resetsAt: sample.resetsAt
             )
-            changed = ingest(window: historicalWindow, at: sample.timestamp) || changed
+            changed = ingest(window: historicalWindow, at: sample.timestamp, isBackfill: true) || changed
         }
         if changed {
             trim(relativeTo: document.readings.map(\.timestamp).max() ?? Date())
@@ -316,7 +348,8 @@ public final class UsageHistoryStore {
         }
     }
 
-    private func ingest(window: UsageWindow, at timestamp: Date) -> Bool {
+    private func ingest(window: UsageWindow, at timestamp: Date, isBackfill: Bool = false,
+                        newIdentity: Bool = false, repairSince: Date? = nil) -> Bool {
         guard window.usedPercent.isFinite, window.usedPercent >= 0,
               window.durationMinutes > 0, window.durationMinutes <= 525_600,
               timestamp <= window.resetsAt.addingTimeInterval(60) else { return false }
@@ -328,10 +361,10 @@ public final class UsageHistoryStore {
                 $0.windowID == previous.windowID && $0.cycleStartedAt == previous.cycleStartedAt
             }.map(\.usedPercent).max() ?? previous.usedPercent
         } ?? window.usedPercent
-        let sameCycle = previous.map {
+        let sameCycle = !newIdentity && (previous.map {
             Self.isSameCycle(previous: $0, percent: window.usedPercent, reset: window.resetsAt,
                              duration: window.durationMinutes, at: timestamp, highWater: highWater)
-        } ?? false
+        } ?? false)
         let start: Date
         let known: Bool
         if let previous, sameCycle {
@@ -344,14 +377,35 @@ public final class UsageHistoryStore {
             start = known ? reportedStart : timestamp
         }
         if let last = document.readings.last, timestamp < last.timestamp { presentationCache = nil }
+        let status = isBackfill ? nil : window.generalLimitStatus
+        if sameCycle, let repairSince, status == .unconfirmed, window.ordinaryUsageAllowed == true {
+            repairLegacyPeak(for: window, cycleStart: start, since: repairSince)
+        }
         document.readings.append(UsageHistoryReading(
             windowID: window.id, timestamp: timestamp, usedPercent: window.usedPercent,
             resetsAt: window.resetsAt, durationMinutes: window.durationMinutes,
-            cycleStartedAt: start, cycleStartKnown: known
+            cycleStartedAt: start, cycleStartKnown: known, generalLimitStatus: status,
+            startsNewScope: newIdentity && !known ? true : nil
         ))
         // Persist quiet polls as well: they establish baselines around midnight in
         // any time zone, including one the user has not visited yet.
         return true
+    }
+
+    /// A tolerated dip or an intervening poll without permission must not
+    /// leave an unverified 100 in the daily high-water mark.
+    private func repairLegacyPeak(for window: UsageWindow, cycleStart: Date, since cutoff: Date) {
+        for index in document.readings.indices.reversed() {
+            let reading = document.readings[index]
+            guard reading.timestamp >= cutoff else { break }
+            guard reading.windowID == window.id else { continue }
+            guard reading.cycleStartedAt == cycleStart, reading.generalLimitStatus != .reached,
+                  abs(reading.resetsAt.timeIntervalSince(window.resetsAt)) < 60 else { break }
+            if reading.usedPercent == 100, reading.generalLimitStatus == nil {
+                document.readings[index].generalLimitStatus = .unconfirmed
+                presentationCache = nil
+            }
+        }
     }
 
     private static func isSameCycle(previous: UsageHistoryReading, percent: Double, reset: Date,
@@ -390,7 +444,7 @@ public final class UsageHistoryStore {
         var replacements: [CycleKey: UsageHistoryReading] = [:]
         return readings.map { reading in
             let key = CycleKey(windowID: reading.windowID, start: reading.cycleStartedAt)
-            if replacements[key] == nil, !reading.cycleStartKnown,
+            if replacements[key] == nil, !reading.cycleStartKnown, reading.startsNewScope != true,
                reading.cycleStartedAt == reading.timestamp,
                let previous = latest[reading.windowID],
                previous.cycleStartedAt != reading.cycleStartedAt,
@@ -405,7 +459,8 @@ public final class UsageHistoryStore {
             let repaired = UsageHistoryReading(windowID: reading.windowID, timestamp: reading.timestamp,
                 usedPercent: reading.usedPercent, resetsAt: reading.resetsAt, durationMinutes: reading.durationMinutes,
                 cycleStartedAt: replacement?.cycleStartedAt ?? reading.cycleStartedAt,
-                cycleStartKnown: replacement?.cycleStartKnown ?? reading.cycleStartKnown)
+                cycleStartKnown: replacement?.cycleStartKnown ?? reading.cycleStartKnown,
+                generalLimitStatus: reading.generalLimitStatus, startsNewScope: reading.startsNewScope)
             latest[reading.windowID] = repaired
             let canonical = CycleKey(windowID: repaired.windowID, start: repaired.cycleStartedAt)
             peaks[canonical] = max(peaks[canonical] ?? repaired.usedPercent, repaired.usedPercent)
@@ -526,8 +581,30 @@ public final class UsageHistoryStore {
         if let forecastScopeError { persistenceError = forecastScopeError }
     }
 
+    /// Keep the 0.4.1 checkpoint format. Older writers drop display metadata
+    /// such as limit confirmation without changing any forecast inputs.
+    private struct ForecastCheckpointReading: Encodable {
+        let windowID: String
+        let timestamp: Date
+        let usedPercent: Double
+        let resetsAt: Date
+        let durationMinutes: Int
+        let cycleStartedAt: Date
+        let cycleStartKnown: Bool
+
+        init(_ reading: UsageHistoryReading) {
+            windowID = reading.windowID
+            timestamp = reading.timestamp
+            usedPercent = reading.usedPercent
+            resetsAt = reading.resetsAt
+            durationMinutes = reading.durationMinutes
+            cycleStartedAt = reading.cycleStartedAt
+            cycleStartKnown = reading.cycleStartKnown
+        }
+    }
+
     private static func forecastReadingsHash(_ readings: [UsageHistoryReading]) -> String? {
-        let normalized = readings.sorted {
+        let normalized = readings.map(ForecastCheckpointReading.init).sorted {
             if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
             if $0.windowID != $1.windowID { return $0.windowID < $1.windowID }
             if $0.resetsAt != $1.resetsAt { return $0.resetsAt < $1.resetsAt }

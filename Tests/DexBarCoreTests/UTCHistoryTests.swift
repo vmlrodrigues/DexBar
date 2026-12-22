@@ -8,9 +8,10 @@ final class UTCHistoryTests: XCTestCase {
         result.timeZone = TimeZone(identifier: zone)!
         return result
     }
-    private func snapshot(_ percent: Double, _ at: Date, reset: Date) -> UsageSnapshot {
+    private func snapshot(_ percent: Double, _ at: Date, reset: Date, allowed: Bool? = nil) -> UsageSnapshot {
         UsageSnapshot(weekly: UsageWindow(id: "codex.primary", bucketID: "codex", bucketName: "General",
-            usedPercent: percent, durationMinutes: 10_080, resetsAt: reset), supplementary: [],
+            usedPercent: percent, durationMinutes: 10_080, resetsAt: reset,
+            ordinaryUsageAllowed: allowed), supplementary: [],
             planType: "pro", credits: nil, resetCreditsAvailable: 0, fetchedAt: at)
     }
     private func temporaryURL() throws -> URL {
@@ -18,6 +19,61 @@ final class UTCHistoryTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir.appendingPathComponent("usage-history.json")
+    }
+
+    func testLastPointWaitsForConfirmationAcrossMidnightAndReload() throws {
+        let url = try temporaryURL()
+        let reset = date("2026-09-08T00:00:00Z")
+        let store = UsageHistoryStore(url: url, calendar: calendar("GMT"))
+        store.record(snapshot(0, date("2026-09-01T00:00:00Z"), reset: reset))
+        store.record(snapshot(60, date("2026-09-02T00:00:00Z"), reset: reset))
+        let pending = snapshot(100, date("2026-09-02T23:58:00Z"), reset: reset, allowed: true)
+        store.record(pending)
+        let before = try XCTUnwrap(store.windows(for: pending.weekly.id).first)
+        XCTAssertEqual(before.lastObservedDay?.endingPercent, 99)
+        XCTAssertEqual(before.days.compactMap(\.usedPercent).reduce(0, +), 99)
+        let forecast = try XCTUnwrap(store.weeklyProjection(for: pending))
+        XCTAssertGreaterThan(forecast.projectedPercent, 100)
+        XCTAssertNil(forecast.limitReachedAt)
+
+        let reopened = UsageHistoryStore(url: url, calendar: calendar("GMT"))
+        XCTAssertEqual(reopened.windows(for: pending.weekly.id).first, before)
+        XCTAssertEqual(reopened.weeklyProjection(for: pending), forecast)
+        reopened.record(snapshot(100, date("2026-09-03T00:02:00Z"), reset: reset, allowed: false))
+        let windows = reopened.windows(for: pending.weekly.id)
+        XCTAssertEqual(windows.count, 1)
+        XCTAssertEqual(windows.first?.lastObservedDay?.startingPercent, 99)
+        XCTAssertEqual(windows.first?.lastObservedDay?.endingPercent, 100)
+        XCTAssertEqual(windows.first?.lastObservedDay?.usedPercent, 1)
+        let sydney = reopened.windows(for: pending.weekly.id, calendar: calendar("Australia/Sydney"))
+        XCTAssertEqual(sydney.first?.days.compactMap(\.usedPercent).reduce(0, +), 100)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let readings = try XCTUnwrap(document["readings"] as? [[String: Any]])
+        XCTAssertEqual(readings.compactMap { $0["usedPercent"] as? Int }, [0, 60, 100, 100])
+    }
+
+    func testUnidentifiedBackfillCannotBeReassignedToCurrentAccount() throws {
+        let url = try temporaryURL()
+        let store = UsageHistoryStore(url: url, calendar: calendar("GMT"))
+        let start = date("2026-09-01T00:00:00Z")
+        let reset = start.addingTimeInterval(7 * 86_400)
+        let pending = snapshot(100, start.addingTimeInterval(3600), reset: reset, allowed: true)
+        let samples = [(-300.0, 100.0), (0, 0), (300, 100), (600, 100)].map { offset, percent in
+            ProjectionSample(windowID: pending.weekly.id, timestamp: start.addingTimeInterval(offset),
+                             usedPercent: percent, resetsAt: offset < 0 ? start : reset)
+        }
+        store.backfill(samples: samples, for: pending.weekly)
+        XCTAssertEqual(store.windows(for: pending.weekly.id).first?.lastObservedDay?.usedPercent, 100)
+        store.record(pending)
+        let windows = store.windows(for: pending.weekly.id)
+        XCTAssertEqual(windows.count, 2)
+        XCTAssertEqual(windows.first?.lastObservedDay?.usedPercent, 100)
+        XCTAssertEqual(windows.first?.lastObservedDay?.endingPercent, 99)
+        XCTAssertEqual(windows.last?.lastObservedDay?.endingPercent, 100)
+        let reopened = UsageHistoryStore(url: url, calendar: calendar("GMT"))
+        XCTAssertEqual(reopened.windows(for: pending.weekly.id), windows)
+        reopened.record(snapshot(100, start.addingTimeInterval(3900), reset: reset, allowed: false))
+        XCTAssertEqual(reopened.windows(for: pending.weekly.id).first?.lastObservedDay?.usedPercent, 100)
     }
 
     @MainActor

@@ -11,14 +11,63 @@ extension UsageHealth {
     }
 }
 
-func formatWindow(_ window: UsageWindow, format: BarFormat, now: Date) -> String {
-    let percent = "\(window.roundedPercent)%"
-    let time = shortDuration(window.resetsAt.timeIntervalSince(now))
-    switch format {
-    case .percentTime: return "\(percent) · \(time)"
-    case .timePercent: return "\(time) · \(percent)"
-    case .percent: return percent
-    case .time: return time
+enum UsageCreditSymbol {
+    // macOS 14 lacks the bifold wallet. Resolve once for both the menu and popover.
+    static let name = NSImage(systemSymbolName: "wallet.bifold", accessibilityDescription: nil) == nil
+        ? "creditcard" : "wallet.bifold"
+}
+
+struct MenuBarReading {
+    let text: String
+    let symbol: String?
+    let health: UsageHealth
+    let detail: String?
+
+    init(snapshot: UsageSnapshot, creditForecast: CreditForecast, format: BarFormat,
+         now: Date, channel: BuildChannel, locale: Locale = .current) {
+        let window: UsageWindow
+        let value: String
+        let creditSymbol: String?
+        if let reset = snapshot.generalLimitResetWindow {
+            window = reset
+            let balance = snapshot.credits.flatMap {
+                Self.balance($0, depleted: creditForecast == .depleted, locale: locale)
+            }
+            value = balance?.text ?? "100%"
+            health = balance?.health ?? .critical
+            creditSymbol = balance == nil ? nil : UsageCreditSymbol.name
+            let timing = resetTimingDescription(reset.resetsAt, relativeTo: now)
+            if snapshot.isGeneralLimitAmbiguous {
+                detail = "\(balance?.description ?? "Included usage limit reached")\nNext general reset \(timing)"
+            } else {
+                detail = balance.map { "\($0.description)\n\(reset.title) resets \(timing)" }
+            }
+        } else {
+            window = snapshot.preferredMenuWindow
+            value = "\(window.roundedPercent)%"
+            health = window.health
+            creditSymbol = nil
+            detail = nil
+        }
+        symbol = StatusSymbolPolicy.symbolName(channel: channel, isWeekly: window.isWeekly,
+                                               creditSymbol: creditSymbol)
+        let time = shortDuration(window.resetsAt.timeIntervalSince(now))
+        switch format {
+        case .percentTime: text = "\(value) · \(time)"
+        case .timePercent: text = "\(time) · \(value)"
+        case .percent: text = value
+        case .time: text = time
+        }
+    }
+
+    private static func balance(_ credits: UsageCredits, depleted: Bool, locale: Locale)
+        -> (text: String, description: String, health: UsageHealth)? {
+        if credits.unlimited { return ("∞", "Unlimited usage credits", .normal) }
+        guard let amount = CreditBalance.parse(credits.balance),
+              amount > 0 || credits.hasCredits || depleted else { return nil }
+        let compact = CreditBalance.compact(amount, locale: locale)
+        let full = CreditBalance.formatted(amount, locale: locale)
+        return (compact, "\(full) usage credits remaining", amount == 0 ? .critical : .warning)
     }
 }
 
@@ -46,32 +95,10 @@ enum StatusSymbolCache {
 }
 
 @MainActor
-func attributedStatus(window: UsageWindow, format: BarFormat, now: Date, suffix: String) -> NSAttributedString {
+func attributedStatus(_ text: String, symbol: String?, health: UsageHealth) -> NSAttributedString {
     let output = NSMutableAttributedString()
     let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-    let symbol = StatusSymbolPolicy.symbolName(
-        channel: CurrentBuild.channel,
-        isWeekly: window.isWeekly
-    )
-    if let symbol, let image = StatusSymbolCache.image(name: symbol, health: window.health) {
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        attachment.bounds = CGRect(x: 0, y: -2, width: image.size.width, height: image.size.height)
-        output.append(NSAttributedString(attachment: attachment))
-    }
-    output.append(NSAttributedString(
-        string: " " + formatWindow(window, format: format, now: now) + suffix,
-        attributes: [.font: font, .foregroundColor: window.health.nsColor]
-    ))
-    return output
-}
-
-@MainActor
-func attributedPlainStatus(_ text: String, health: UsageHealth) -> NSAttributedString {
-    let output = NSMutableAttributedString()
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-    if let symbol = StatusSymbolPolicy.symbolName(channel: CurrentBuild.channel, isWeekly: nil),
-       let image = StatusSymbolCache.image(name: symbol, health: health) {
+    if let symbol, let image = StatusSymbolCache.image(name: symbol, health: health) {
         let attachment = NSTextAttachment()
         attachment.image = image
         attachment.bounds = CGRect(x: 0, y: -2, width: image.size.width, height: image.size.height)

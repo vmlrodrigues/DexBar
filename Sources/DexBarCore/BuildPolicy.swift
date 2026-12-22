@@ -24,8 +24,9 @@ public enum BuildChannel: String, Equatable, Sendable {
 
 public enum StatusSymbolPolicy {
     /// `isWeekly == nil` represents loading or failure text without a usage window.
-    public static func symbolName(channel: BuildChannel, isWeekly: Bool?) -> String? {
+    public static func symbolName(channel: BuildChannel, isWeekly: Bool?, creditSymbol: String? = nil) -> String? {
         if channel == .development { return "hammer.fill" }
+        if let creditSymbol { return creditSymbol }
         guard let isWeekly else { return nil }
         return isWeekly ? "calendar" : "clock"
     }

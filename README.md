@@ -24,8 +24,9 @@ SwiftUI and AppKit, contains no web view, and stays out of the Dock. The normal 
 deliberately quiet: weekly usage remains primary, while shorter or model-specific limits
 surface only when Codex reports that they matter.
 
-Version **0.4.1** adds a countdown to the next Codex reset credit expiry.
-[0.4.1 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.4.1)
+Version **0.5.0** shows your remaining usage credits and reset countdown in the menu bar
+when your included allowance runs out.
+[0.5.0 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.5.0)
 
 <p align="center">
   <a href="Docs/DexBar-current.png"><img src="Docs/DexBar-current.png" width="600" alt="DexBar showing the minimal weekly usage view"></a>
@@ -62,6 +63,14 @@ Version **0.4.1** adds a countdown to the next Codex reset credit expiry.
 The menu bar normally represents the weekly window. If an active supplementary window becomes
 more urgent, DexBar automatically surfaces that window instead. Its text can be configured as
 percentage and time, time and percentage, percentage only, or time only.
+
+Codex can report 100% while you still have included usage left. DexBar holds the general
+allowance at **99%** until Codex confirms the limit. If you have usage credits, a wallet
+or card icon and compact balance then replace the percentage in the menu bar. For example,
+`62.1k · 3d 21h` means about 62,100 credits remain and the allowance resets in 3 days
+and 21 hours. Hover for the full balance. The percentage returns when the allowance renews.
+If both windows report 100% and Codex hasn’t identified which one blocked usage, the
+countdown shows the next reset. Each meter stays at 99% until its own limit is confirmed.
 
 ## Daily history
 
@@ -144,7 +153,8 @@ the current allowance has a full day of evidence; actual 80% and 95% usage alert
 
 ## Usage credits
 
-The remaining credit balance uses two decimal places. A separate estimate beneath it shows
+The popover shows the remaining credit balance to two decimal places. A positive balance
+below 0.01 appears as `<0.01`. A separate estimate beneath it shows
 how long the balance may last at the recorded spending pace. It starts collecting evidence
 when the balance begins falling and shows an estimate after one hour, labelled **Preliminary**
 until 24 hours. It updates with each reading, initially using the overall spending pace,
@@ -202,7 +212,7 @@ or copy authentication tokens into its own files or logs. Checking usage does no
 consume allowance, or start a usage window.
 
 For projection and daily history, DexBar stores window identifiers, usage percentages,
-absolute UTC timestamps, reset dates, and window durations. Projection samples are retained
+absolute UTC timestamps, reset dates, window durations and limit confirmations. Projection samples are retained
 for eight days in `~/Library/Application Support/DexBar/projection-history.json`; usage readings
 are retained for thirteen weeks in `~/Library/Application Support/DexBar/usage-readings.json`
 (with one preceding baseline for retained cycles). Local days and coverage markers are derived

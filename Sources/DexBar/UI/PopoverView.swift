@@ -187,6 +187,12 @@ struct PopoverView: View {
                         )
                         .forecastInfoControl()
                     }
+                    if snapshot.isGeneralLimitAmbiguous {
+                        Text("Included usage is paused. Codex hasn’t confirmed which window reached its limit.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity)
@@ -238,7 +244,7 @@ struct PopoverView: View {
                 if let credits = usageCredits {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Label("Usage credits", systemImage: "wallet.bifold")
+                            Label("Usage credits", systemImage: UsageCreditSymbol.name)
                             Spacer()
                             Text(credits.displayBalance())
                                 .fontWeight(.medium)

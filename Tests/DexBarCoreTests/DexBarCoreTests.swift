@@ -15,6 +15,80 @@ final class DexBarCoreTests: XCTestCase {
         XCTAssertEqual(snapshot.preferredMenuWindow.id, snapshot.weekly.id)
     }
 
+    func testGeneralUsageWaitsForExhaustionWithoutChangingRawReading() throws {
+        let cases: [(allowed: Any?, reachedType: String?, expected: Int)] = [
+            (true, nil, 99),
+            (true, "rate_limit_reached", 99),
+            (false, nil, 100),
+            (false, "rate_limit_reached", 100),
+            (nil, nil, 99),
+            (NSNull(), nil, 99),
+            (nil, "rate_limit_reached", 100),
+            (NSNull(), "rate_limit_reached", 100),
+            (nil, "unknown", 99),
+        ]
+        for item in cases {
+            let general = bucket(
+                id: "codex", name: NSNull(), primaryPercent: 100, primaryMinutes: 10_080,
+                secondaryPercent: nil, secondaryMinutes: nil, plan: "pro", reachedType: item.reachedType
+            )
+            var json: [String: Any] = ["rateLimitsByLimitId": ["codex": general]]
+            json["ordinaryUsageAllowed"] = item.allowed
+            let snapshot = try mappedLimits(json)
+            let context = "allowed=\(String(describing: item.allowed)), reached=\(String(describing: item.reachedType))"
+            XCTAssertEqual(snapshot.weekly.usedPercent, 100, context)
+            XCTAssertEqual(snapshot.weekly.roundedPercent, item.expected, context)
+            XCTAssertEqual(snapshot.weekly.utilization, Double(item.expected) / 100, accuracy: 0.0001, context)
+            XCTAssertEqual(snapshot.preferredMenuWindow.roundedPercent, item.expected, context)
+        }
+    }
+
+    func testLegacyGeneralWindowsOnlyCapUsageThatWouldShowAsFull() throws {
+        for (short, weekly) in [(100.0, 42.0), (20.0, 100.0), (100.0, 100.0)] {
+            for allowed in [true, false] {
+                let general = bucket(
+                    id: "codex", name: NSNull(), primaryPercent: short, primaryMinutes: 300,
+                    secondaryPercent: weekly, secondaryMinutes: 10_080, plan: "pro",
+                    reachedType: allowed ? nil : "rate_limit_reached"
+                )
+                let snapshot = try mappedLimits(["rateLimits": general, "ordinaryUsageAllowed": allowed])
+                let fiveHour = try XCTUnwrap(snapshot.supplementary.first)
+                XCTAssertEqual(fiveHour.usedPercent, short)
+                XCTAssertEqual(snapshot.weekly.usedPercent, weekly)
+                let ambiguous = !allowed && short == 100 && weekly == 100
+                XCTAssertEqual(snapshot.isGeneralLimitAmbiguous, ambiguous)
+                XCTAssertEqual(fiveHour.roundedPercent, (allowed || ambiguous) && short == 100 ? 99 : Int(short))
+                XCTAssertEqual(snapshot.weekly.roundedPercent, (allowed || ambiguous) && weekly == 100 ? 99 : Int(weekly))
+            }
+        }
+    }
+
+    func testFullModelWindowOutranksGeneralWindowStillAllowingUsage() throws {
+        let data = payloadData(generalWeekly: 100, sparkShort: 100, sparkWeekly: 0)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json["ordinaryUsageAllowed"] = true
+        let snapshot = try mappedLimits(json)
+        XCTAssertEqual(snapshot.weekly.roundedPercent, 99)
+        XCTAssertEqual(snapshot.preferredMenuWindow.id, "codex_bengalfox.primary")
+        XCTAssertEqual(snapshot.preferredMenuWindow.roundedPercent, 100)
+        XCTAssertEqual(snapshot.preferredMenuWindow.utilization, 1)
+    }
+
+    func testPartialBucketMapIncludesGeneralShortWindowWithoutOverridingKeyedData() throws {
+        let fallback = bucket(id: "codex", name: NSNull(), primaryPercent: 100, primaryMinutes: 300,
+                              secondaryPercent: 44, secondaryMinutes: 10_080, plan: "pro")
+        var buckets = ["model": bucket(id: "model", name: "Model", primaryPercent: 10,
+                                      primaryMinutes: 300, secondaryPercent: nil, secondaryMinutes: nil, plan: nil)]
+        func snapshot() throws -> UsageSnapshot {
+            try mappedLimits(["rateLimits": fallback, "rateLimitsByLimitId": buckets, "ordinaryUsageAllowed": false])
+        }
+        XCTAssertEqual(try snapshot().generalLimitResetWindow?.id, "codex.primary")
+        buckets["codex"] = bucket(id: "codex", name: NSNull(), primaryPercent: 20, primaryMinutes: 300,
+                                  secondaryPercent: 45, secondaryMinutes: 10_080, plan: "pro")
+        XCTAssertNil(try snapshot().generalLimitResetWindow)
+        XCTAssertEqual(try snapshot().weekly.roundedPercent, 45)
+    }
+
     func testFiveHourWindowAppearsOnlyAfterItBecomesActive() throws {
         let inactive = try mappedSnapshot(sparkShort: 0, sparkWeekly: 0)
         XCTAssertTrue(inactive.supplementary.isEmpty)
@@ -62,11 +136,7 @@ final class DexBarCoreTests: XCTestCase {
             ),
             "rateLimitResetCredits": ["availableCount": 0],
         ]
-        let payload = try JSONDecoder().decode(
-            AppServerRateLimitsPayload.self,
-            from: JSONSerialization.data(withJSONObject: json)
-        )
-        let snapshot = try UsageMapper.snapshot(from: payload, now: now)
+        let snapshot = try mappedLimits(json)
         XCTAssertEqual(snapshot.weekly.id, "codex.secondary")
         XCTAssertEqual(snapshot.supplementary.map(\.id), ["codex.primary"])
     }
@@ -721,6 +791,14 @@ final class DexBarCoreTests: XCTestCase {
             resetCreditsAvailable: 0,
             fetchedAt: now
         )
+    }
+
+    private func mappedLimits(_ json: [String: Any]) throws -> UsageSnapshot {
+        let payload = try JSONDecoder().decode(
+            AppServerRateLimitsPayload.self,
+            from: JSONSerialization.data(withJSONObject: json)
+        )
+        return try UsageMapper.snapshot(from: payload, now: now)
     }
 
     private func mappedSnapshot(
