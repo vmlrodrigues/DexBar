@@ -7,9 +7,11 @@ final class CreditHistoryTests: XCTestCase {
         CreditSample(timestamp: start.addingTimeInterval(hour * 3600), balance: balance)
     }
     private func snapshot(_ hour: Double, _ balance: String?, account: String? = "account-a",
-                          plan: String = "plus", unlimited: Bool = false, hasCredits: Bool = true) -> UsageSnapshot {
+                          plan: String = "plus", unlimited: Bool = false, hasCredits: Bool = true,
+                          allowed: Bool? = nil, used: Double = 10) -> UsageSnapshot {
         UsageSnapshot(weekly: UsageWindow(id: "codex.primary", bucketID: "codex", bucketName: "General",
-            usedPercent: 10, durationMinutes: 10080, resetsAt: start.addingTimeInterval(7 * 86400)),
+            usedPercent: used, durationMinutes: 10080, resetsAt: start.addingTimeInterval(7 * 86400),
+            ordinaryUsageAllowed: allowed),
             supplementary: [], planType: plan,
             credits: UsageCredits(hasCredits: hasCredits, unlimited: unlimited, balance: balance),
             resetCreditsAvailable: 0, fetchedAt: start.addingTimeInterval(hour * 3600), accountID: account)
@@ -111,6 +113,215 @@ final class CreditHistoryTests: XCTestCase {
         let p = try estimate(store.forecast)
         XCTAssertTrue(p.preliminary)
         XCTAssertEqual(p.secondsRemaining / 3600, 99, accuracy: 0.001)
+    }
+
+    func testIncludedUsageHidesForecastImmediatelyAndKeepsBalanceAndHistory() async throws {
+        let path = try url()
+        let worker = UsageHistoryWorker(store: .inMemory(), creditStore: CreditHistoryStore(url: path))
+        func refresh(_ reading: UsageSnapshot) async -> UsageHistoryWorker.Result {
+            await worker.update(reading, projectionSamples: [], calendar: Calendar(identifier: .gregorian))
+        }
+        _ = await refresh(snapshot(0, "1000", allowed: false, used: 100))
+        let spending = await refresh(snapshot(1, "900", allowed: false, used: 100))
+        _ = try estimate(spending.creditForecast)
+        let quiet = await refresh(snapshot(1.1, "900", used: 100))
+        _ = try estimate(quiet.creditForecast)
+        let renewed = await refresh(snapshot(1.2, "900", allowed: true, used: 0))
+        XCTAssertNil(renewed.persistenceError)
+        XCTAssertEqual(renewed.snapshot.credits?.balance, "900")
+        XCTAssertNil(renewed.snapshot.generalLimitResetWindow)
+        XCTAssertEqual(renewed.creditForecast, .unavailable)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        struct Saved: Decodable { let samples: [CreditSample] }
+        let saved = try decoder.decode(Saved.self, from: Data(contentsOf: path))
+        XCTAssertEqual(saved.samples.map(\.balance), [1000, 900, 900, 900])
+    }
+
+    func testRecoveryEndsOldSpendingPeriodAcrossRelaunchAndLongIdleGap() throws {
+        let path = try url()
+        var store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1000", allowed: false, used: 100))
+        store.record(snapshot(1, "900", allowed: false, used: 100))
+        _ = try estimate(store.forecast)
+        // A short window can renew while the weekly reading still rounds to full.
+        store.record(snapshot(1.1, "900", allowed: true, used: 100))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(1.2, "900", used: 100))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store.record(snapshot(2, "890", allowed: true, used: 1))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(10, "880", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+        store.record(snapshot(10.5, "875", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+        store.record(snapshot(11, "870", allowed: false, used: 100))
+        let fresh = try estimate(store.forecast)
+        XCTAssertTrue(fresh.preliminary)
+        XCTAssertEqual(fresh.creditsPerDay, 240, accuracy: 0.001)
+    }
+
+    func testIncludedUsageSuppressesCollectionButPreservesDepletion() {
+        let store = CreditHistoryStore(url: nil)
+        store.record(snapshot(0, "100", allowed: false, used: 100))
+        store.record(snapshot(0.5, "90", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+        store.record(snapshot(0.6, "90", allowed: true))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store.record(snapshot(1, "0", hasCredits: false, allowed: true))
+        XCTAssertEqual(store.forecast, .depleted)
+    }
+
+    func testRecoveryOnDuplicateReadingAndEarlierClockRestart() throws {
+        let path = try url()
+        var store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1000", allowed: false, used: 100))
+        store.record(snapshot(2, "900", allowed: false, used: 100))
+        _ = try estimate(store.forecast)
+        // A permission change matters even if the timestamp and balance repeat.
+        store.record(snapshot(2, "900", allowed: true, used: 100))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store = CreditHistoryStore(url: path)
+        XCTAssertNil(store.persistenceError)
+        store.record(snapshot(1, "900", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+        store.record(snapshot(2, "890", allowed: false, used: 100))
+        XCTAssertEqual(try estimate(store.forecast).creditsPerDay, 240, accuracy: 0.001)
+    }
+
+    func testUnknownPermissionCanRebuildFromNewSpendingOnly() throws {
+        let path = try url()
+        var store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1000"))
+        store.record(snapshot(1, "900"))
+        _ = try estimate(store.forecast)
+        // Confirm renewal, then lose the permission signal again.
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(2, "900", allowed: true))
+        store.record(snapshot(3, "900"))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store.record(snapshot(3.5, "895"))
+        XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(4, "890"))
+        XCTAssertEqual(try estimate(store.forecast).creditsPerDay, 240, accuracy: 0.001)
+    }
+
+    func testUnknownReadingsAfterRenewalCannotStartTheNextConfirmedPeriod() throws {
+        for gap in [0.25, 2.0, 8.0] {
+            let path = try url()
+            var store = CreditHistoryStore(url: path)
+            store.record(snapshot(0, "1000", allowed: false, used: 100))
+            store.record(snapshot(1, "900", allowed: false, used: 100))
+            store.record(snapshot(1.1, "900", allowed: true))
+            store.record(snapshot(1.2, "900"))
+            store.record(snapshot(1.5, "900"))
+            XCTAssertEqual(store.forecast, .unavailable)
+
+            let blocked = 1.5 + gap
+            store = CreditHistoryStore(url: path)
+            store.record(snapshot(blocked, "890", allowed: false, used: 100))
+            XCTAssertEqual(store.forecast, .waitingForSpending)
+            store = CreditHistoryStore(url: path)
+            store.record(snapshot(blocked + 0.5, "885", used: 100))
+            XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+            store.record(snapshot(blocked + 1, "880", allowed: false, used: 100))
+            XCTAssertEqual(try estimate(store.forecast).creditsPerDay, 240, accuracy: 0.001)
+        }
+    }
+
+    func testUnconfirmedPollsCannotTurnAnOfflineGapIntoAnEstimate() throws {
+        let path = try url()
+        let store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1000", allowed: true))
+        store.record(snapshot(0.5, "1000"))
+        store.record(snapshot(8, "900"))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+        store.record(snapshot(8.5, "895"))
+        XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+        store.record(snapshot(9, "890"))
+        XCTAssertEqual(try estimate(store.forecast).creditsPerDay, 240, accuracy: 0.001)
+    }
+
+    func testDuplicateUnknownReadingCannotReclassifyAnIncludedBalance() {
+        let store = CreditHistoryStore(url: nil)
+        store.record(snapshot(0, "1000", allowed: true))
+        store.record(snapshot(0, "1000"))
+        store.record(snapshot(0.5, "900"))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store.record(snapshot(1, "890", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+    }
+
+    func testUpgradeKeepsLegacyBalancesButStartsANewForecastOnce() throws {
+        let path = try url()
+        // Encode only fields available to 0.5.0. Its balance history cannot
+        // tell us whether the allowance renewed between readings.
+        struct LegacyHistory: Codable {
+            let schemaVersion: Int
+            let scopeHash: String
+            let samples: [CreditSample]
+            let lastRecordedAt: Date
+        }
+        let seed = CreditHistoryStore(url: path)
+        seed.record(snapshot(0, "1000"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let scope = try decoder.decode(LegacyHistory.self, from: Data(contentsOf: path)).scopeHash
+        let legacy = LegacyHistory(schemaVersion: 1, scopeHash: scope,
+            samples: [sample(0, 1000), sample(1, 900), sample(2, 900)], lastRecordedAt: sample(2, 900).timestamp)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        try encoder.encode(legacy).write(to: path)
+
+        var store = CreditHistoryStore(url: path)
+        XCTAssertNil(store.persistenceError)
+        store.record(snapshot(3, "900", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+        let migrated = try decoder.decode(LegacyHistory.self, from: Data(contentsOf: path))
+        XCTAssertEqual(migrated.schemaVersion, 2) // 0.5.0 only writes version 1.
+        XCTAssertEqual(migrated.samples, legacy.samples + [sample(3, 900)])
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(3.5, "895", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .collecting(minutes: 30))
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(4, "890", allowed: false, used: 100))
+        XCTAssertEqual(try estimate(store.forecast).creditsPerDay, 240, accuracy: 0.001)
+
+        // A 0.5.0 writer that was already running can still replace the file.
+        // Re-import safely even if the first refresh has no permission signal.
+        try encoder.encode(legacy).write(to: path)
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(3, "900"))
+        XCTAssertEqual(store.forecast, .unavailable)
+        store = CreditHistoryStore(url: path)
+        store.record(snapshot(5, "890", allowed: false, used: 100))
+        XCTAssertEqual(store.forecast, .waitingForSpending)
+    }
+
+    func testIncludedUsagePermissionSurvivesModelOnlyResponse() throws {
+        let data = Data("""
+        {
+          "accountId": "account-a", "ordinaryUsageAllowed": true,
+          "rateLimits": {
+            "limitId": "model", "planType": "plus",
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1790010800},
+            "credits": {"hasCredits": true, "unlimited": false, "balance": "900"}
+          }
+        }
+        """.utf8)
+        let payload = try JSONDecoder().decode(AppServerRateLimitsPayload.self, from: data)
+        let reading = try UsageMapper.snapshot(from: payload, now: start.addingTimeInterval(7200))
+        XCTAssertNil(reading.weekly.ordinaryUsageAllowed)
+        XCTAssertEqual(reading.weekly.roundedPercent, 100)
+        let store = CreditHistoryStore(url: nil)
+        store.record(snapshot(0, "1000", allowed: false, used: 100))
+        store.record(snapshot(1, "900", allowed: false, used: 100))
+        _ = try estimate(store.forecast)
+        store.record(reading)
+        XCTAssertEqual(store.forecast, .unavailable)
     }
 
     func testRecentAccelerationAndIdlePeriods() throws {
@@ -242,6 +453,38 @@ final class CreditHistoryTests: XCTestCase {
         future.record(snapshot(0, "100"))
         XCTAssertNotNil(future.persistenceError)
         XCTAssertEqual(try Data(contentsOf: path), bytes)
+    }
+
+    func testTrackingSurvivesBaselineAgingOutAndRelaunch() throws {
+        let path = try url()
+        let store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1500", allowed: true))
+        for hour in stride(from: 1, through: 205, by: 12) {
+            store.record(snapshot(Double(hour), String(1500 - hour), allowed: false, used: 100))
+        }
+        let restored = CreditHistoryStore(url: path)
+        XCTAssertNil(restored.persistenceError)
+        restored.record(snapshot(206, "1294", used: 100))
+        let forecast = try estimate(restored.forecast)
+        XCTAssertFalse(forecast.preliminary)
+        XCTAssertEqual(forecast.creditsPerDay, 24, accuracy: 0.001)
+    }
+
+    func testMissingForecastPeriodInCurrentFormatDoesNotReuseBalancesOrOverwriteFile() throws {
+        let path = try url()
+        let store = CreditHistoryStore(url: path)
+        store.record(snapshot(0, "1000"))
+        store.record(snapshot(1, "900"))
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+        saved.removeValue(forKey: "period")
+        let damaged = try JSONSerialization.data(withJSONObject: saved)
+        try damaged.write(to: path)
+
+        let restored = CreditHistoryStore(url: path)
+        restored.record(snapshot(2, "800", allowed: false, used: 100))
+        XCTAssertNotNil(restored.persistenceError)
+        XCTAssertEqual(restored.forecast, .waitingForSpending)
+        XCTAssertEqual(try Data(contentsOf: path), damaged)
     }
 
     func testRetentionAndWorkerClearGeneration() async throws {

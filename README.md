@@ -24,9 +24,9 @@ SwiftUI and AppKit, contains no web view, and stays out of the Dock. The normal 
 deliberately quiet: weekly usage remains primary, while shorter or model-specific limits
 surface only when Codex reports that they matter.
 
-Version **0.5.0** shows your remaining usage credits and reset countdown in the menu bar
-when your included allowance runs out.
-[0.5.0 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.5.0)
+Version **0.5.1** hides the credit forecast when your included allowance renews and
+keeps your balance visible.
+[0.5.1 release notes](https://github.com/vmlrodrigues/DexBar/releases/tag/v0.5.1)
 
 <p align="center">
   <a href="Docs/DexBar-current.png"><img src="Docs/DexBar-current.png" width="600" alt="DexBar showing the minimal weekly usage view"></a>
@@ -161,6 +161,12 @@ until 24 hours. It updates with each reading, initially using the overall spendi
 then blending in an hourly-sampled, recency-weighted trend once at least six hours of recent
 history are available. It does not convert subscription percentages into credits.
 
+When Codex confirms that included usage is available again, the estimate disappears and
+the balance stays visible. The next estimate uses only fresh credit spending history.
+An unconfirmed reading between renewal and the next confirmed limit does not start
+the clock. If Codex keeps omitting the permission signal, DexBar can still detect
+spending from a falling balance.
+
 Top-ups/refunds, account or plan changes, unavailable balances, backward clock adjustments,
 and polling gaps over a day restart the estimate. If the service omits account identity,
 the balance still displays but forecasting pauses and its history is discarded, preventing
@@ -223,8 +229,11 @@ history intact. Existing unscoped readings are adopted on the first identified r
 Forecast account boundaries are also saved in `usage-readings.json.forecast-scope.json`, so an
 older DexBar version cannot erase them when saving usage history. Readings added by an older
 version after that checkpoint start fresh forecast evidence on the next successful refresh.
-Credit balances and UTC observation times are retained for eight days in `credit-history.json`,
-with a SHA-256 account-and-plan hash to separate forecasts without storing the raw account ID.
+DexBar keeps eight days of credit balances and UTC observation times in `credit-history.json`,
+along with the current forecast state and a SHA-256 account-and-plan hash. It does not
+store the raw account ID. Upgrading from 0.5.0 or earlier keeps those balances and
+restarts the estimate once because older versions did not record allowance renewals.
+If you reopen 0.5.0 after the upgrade, it cannot save to the newer credit history file.
 Credit history is recorded only while the service provides an account identity.
 DexBar saves reset credit reminder expiry times and hashed identifiers in local
 preferences to avoid repeating an alert after a relaunch.

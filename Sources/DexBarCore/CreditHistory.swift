@@ -77,6 +77,8 @@ public struct CreditEstimate: Equatable, Sendable {
 }
 
 public enum CreditForecastCalculator {
+    fileprivate static let minimumSpan: TimeInterval = 3600
+
     public static func calculate(samples: [CreditSample]) -> CreditForecast {
         guard let last = samples.last,
               samples.allSatisfy({ !$0.balance.isNaN && $0.balance >= 0
@@ -100,7 +102,7 @@ public enum CreditForecastCalculator {
         // A measured decrease over an hour is enough for a preliminary estimate.
         // Do not require drops in separate UTC hour buckets: that would make the
         // first estimate depend on the wall-clock hour when polling began.
-        guard span >= 3600 else {
+        guard span >= minimumSpan else {
             return .collecting(minutes: max(0, Int(span / 60)))
         }
         // Stop presenting a depletion countdown after a full day of no observed
@@ -150,11 +152,60 @@ public enum CreditForecastCalculator {
 
 /// Confined to UsageHistoryWorker so loading and saving never block the UI.
 public final class CreditHistoryStore {
+    private enum ForecastPeriod: Codable {
+        case paused       // Included usage, or imported balances with no known boundary.
+        case unconfirmed  // One or more new readings without a permission signal.
+        case tracking(since: Date)
+    }
+
     private struct Document: Codable {
-        var schemaVersion = 1
+        var schemaVersion = 2
         var scopeHash: String?
         var samples: [CreditSample] = []
         var lastRecordedAt: Date?
+        var period: ForecastPeriod?
+
+        var validPeriod: Bool {
+            if schemaVersion == 1 { return true }
+            guard let period else { return samples.isEmpty }
+            switch period {
+            case .paused, .unconfirmed: return !samples.isEmpty
+            case .tracking(let since): return samples.contains { $0.timestamp == since }
+            }
+        }
+
+        mutating func updatePeriod(for snapshot: UsageSnapshot, duplicate: Bool) {
+            let now = snapshot.fetchedAt
+            if snapshot.ordinaryUsageAllowed == true {
+                period = .paused
+                return
+            }
+            switch period {
+            case .tracking(let since):
+                // Keep the baseline inside the eight-day retention window.
+                if let first = samples.first, first.timestamp > since {
+                    period = .tracking(since: first.timestamp)
+                }
+            case nil:
+                period = .tracking(since: now)
+            case .paused, .unconfirmed:
+                if snapshot.ordinaryUsageAllowed == false || snapshot.generalLimitResetWindow != nil {
+                    // A missing permission while included cannot start the new clock.
+                    period = .tracking(since: now)
+                } else if duplicate {
+                    // The same reading without permission adds no new evidence.
+                    return
+                } else if case .unconfirmed = period, let previous = samples.dropLast().last,
+                          let current = samples.last, current.balance < previous.balance {
+                    // Older clients can still demonstrate spending between two unknown
+                    // readings. A long gap alone must never mature an estimate.
+                    let gap = now.timeIntervalSince(previous.timestamp)
+                    period = .tracking(since: gap < CreditForecastCalculator.minimumSpan ? previous.timestamp : now)
+                } else {
+                    period = .unconfirmed
+                }
+            }
+        }
     }
     private var document = Document()
     private let url: URL?
@@ -168,12 +219,19 @@ public final class CreditHistoryStore {
         do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
-            let loaded = try decoder.decode(Document.self, from: Data(contentsOf: url))
-            guard loaded.schemaVersion == 1,
+            var loaded = try decoder.decode(Document.self, from: Data(contentsOf: url))
+            guard (loaded.schemaVersion == 1 || loaded.schemaVersion == 2), loaded.validPeriod,
                   loaded.samples.allSatisfy({ !$0.balance.isNaN && $0.balance >= 0 && $0.timestamp >= .distantPast && $0.timestamp <= .distantFuture }),
                   zip(loaded.samples, loaded.samples.dropFirst()).allSatisfy({ $0.timestamp < $1.timestamp }),
                   loaded.samples.last.map({ last in loaded.lastRecordedAt.map { $0 >= last.timestamp } ?? false }) ?? true
             else { throw CocoaError(.coderReadCorrupt) }
+            // Version 1 has balances but no reliable spending boundaries. Keep the
+            // samples for history and start tracking at the next successful poll.
+            // Legacy writers refuse to overwrite a version 2 document.
+            if loaded.schemaVersion == 1 {
+                loaded.schemaVersion = 2
+                loaded.period = loaded.samples.isEmpty ? nil : .paused
+            }
             document = loaded
         } catch {
             // Never overwrite an unreadable or future-version credit history.
@@ -209,8 +267,7 @@ public final class CreditHistoryStore {
         }
         guard let credits = snapshot.credits, !credits.unlimited,
               let balance = CreditBalance.parse(credits.balance) else {
-            document.lastRecordedAt = now
-            document.samples = []
+            document = Document(scopeHash: scope, lastRecordedAt: now)
             forecast = .unavailable
             persist()
             return
@@ -226,14 +283,23 @@ public final class CreditHistoryStore {
         if let last = document.samples.last,
            balance > last.balance || now.timeIntervalSince(last.timestamp) > 86400 {
             // A top-up/refund or a long offline gap makes the previous rate unsafe.
-            document.samples = []
+            document = Document(scopeHash: scope)
         }
         let hadBalance = document.samples.contains { $0.balance > 0 }
         if !identicalDuplicate { document.samples.append(CreditSample(timestamp: now, balance: balance)) }
         document.lastRecordedAt = now
-        document.samples.removeAll { $0.timestamp < now.addingTimeInterval(-8 * 86400) }
-        forecast = balance == 0 && !hadBalance && !credits.hasCredits
-            ? .unavailable : CreditForecastCalculator.calculate(samples: document.samples)
+        let cutoff = now.addingTimeInterval(-8 * 86400)
+        document.samples.removeAll { $0.timestamp < cutoff }
+        document.updatePeriod(for: snapshot, duplicate: identicalDuplicate)
+
+        if balance == 0 {
+            forecast = hadBalance || credits.hasCredits ? .depleted : .unavailable
+        } else if case .tracking(let since) = document.period {
+            let current = document.samples.drop(while: { $0.timestamp < since })
+            forecast = CreditForecastCalculator.calculate(samples: Array(current))
+        } else {
+            forecast = .unavailable
+        }
         persist()
     }
 

@@ -176,6 +176,8 @@ public struct UsageSnapshot: Equatable, Sendable {
     public let resetCreditsWithoutExpiration: Int
     public let fetchedAt: Date
     public let accountID: String?
+    // The account permission still applies when only model-specific windows are returned.
+    let ordinaryUsageAllowed: Bool?
 
     public init(
         weekly: UsageWindow,
@@ -188,7 +190,8 @@ public struct UsageSnapshot: Equatable, Sendable {
         resetCreditExpirations: [ResetCreditExpiry] = [],
         resetCreditsWithoutExpiration: Int = 0,
         fetchedAt: Date,
-        accountID: String? = nil
+        accountID: String? = nil,
+        ordinaryUsageAllowed: Bool? = nil
     ) {
         self.weekly = weekly
         self.supplementary = supplementary
@@ -208,6 +211,8 @@ public struct UsageSnapshot: Equatable, Sendable {
         }
         self.fetchedAt = fetchedAt
         self.accountID = accountID
+        self.ordinaryUsageAllowed = ordinaryUsageAllowed ?? weekly.ordinaryUsageAllowed
+            ?? supplementary.lazy.compactMap(\.ordinaryUsageAllowed).first
         resolveGeneralLimit(previous: [])
     }
 
@@ -459,7 +464,8 @@ enum UsageMapper {
             resetCreditExpirations: payload.rateLimitResetCredits?.expirations ?? [],
             resetCreditsWithoutExpiration: payload.rateLimitResetCredits?.withoutExpiration ?? 0,
             fetchedAt: now,
-            accountID: payload.accountId
+            accountID: payload.accountId,
+            ordinaryUsageAllowed: payload.ordinaryUsageAllowed
         )
     }
 
