@@ -3,6 +3,15 @@
   <channel>
     <title>DexBar</title>
     <item>
+      <title>0.5.0</title>
+      <link>https://github.com/vmlrodrigues/DexBar/releases/tag/v0.5.0</link>
+      <pubDate>Wed, 23 Dec 2026 06:55:10 +1100</pubDate>
+      <sparkle:version>41</sparkle:version>
+      <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/vmlrodrigues/DexBar/releases/download/v0.5.0/DexBar-0.5.0.dmg" type="application/octet-stream" length="3357563" sparkle:edSignature="eKUoW7gaQyO6QE7ChsbFU0dn/X9XM1S2izx89D9iqdZS+K+SRrzQWdncGvK2Fd3/JfyZ6MMb/a8jeQKxF1brCw==" />
+    </item>
+    <item>
       <title>0.4.1</title>
       <link>https://github.com/vmlrodrigues/DexBar/releases/tag/v0.4.1</link>
       <pubDate>Wed, 2 Dec 2026 07:05:07 +1100</pubDate>
