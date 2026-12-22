@@ -246,7 +246,9 @@ public enum ProjectionCalculator {
         else { outlook = .mayRunOut }
 
         let limitReachedAt: Date?
-        if rawProjection > 100, pointsPerDay > 0 {
+        // A reported 100 gives no remaining distance to extrapolate, even
+        // while the service still allows included usage.
+        if window.usedPercent < 100, rawProjection > 100, pointsPerDay > 0 {
             limitReachedAt = now.addingTimeInterval((100 - window.usedPercent) / pointsPerDay * 86_400)
         } else {
             limitReachedAt = nil

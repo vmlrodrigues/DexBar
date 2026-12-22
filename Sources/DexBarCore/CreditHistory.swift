@@ -10,7 +10,15 @@ public enum CreditBalance {
         return value
     }
 
+    private static func subcentBalance(_ value: Decimal, locale: Locale) -> String? {
+        let minimum = Decimal(1) / 100
+        guard value > 0, value < minimum else { return nil }
+        let format = Decimal.FormatStyle(locale: locale).precision(.fractionLength(2))
+        return "<" + minimum.formatted(format)
+    }
+
     public static func formatted(_ value: Decimal, locale: Locale = .current) -> String {
+        if let tiny = subcentBalance(value, locale: locale) { return tiny }
         let formatter = NumberFormatter()
         formatter.locale = locale
         formatter.numberStyle = .decimal
@@ -18,6 +26,26 @@ public enum CreditBalance {
         formatter.maximumFractionDigits = 2
         formatter.roundingMode = .halfUp
         return formatter.string(from: NSDecimalNumber(decimal: value)) ?? "Unavailable"
+    }
+
+    /// Match the full balance at two decimal places. Truncate larger values to
+    /// three significant digits so a compact balance never rounds up a unit.
+    public static func compact(_ value: Decimal, locale: Locale = .current) -> String {
+        guard !value.isNaN, value >= 0 else { return "—" }
+        if let tiny = subcentBalance(value, locale: locale) { return tiny }
+        let format = Decimal.FormatStyle(locale: locale).grouping(.never).precision(.fractionLength(0...2))
+
+        var amount = value
+        for suffix in ["", "k", "M", "B", "T"] {
+            if amount < 1000 {
+                let places = amount >= 100 ? 0 : amount >= 10 ? 1 : 2
+                var rounded = Decimal()
+                NSDecimalRound(&rounded, &amount, places, value < 10 ? .plain : .down)
+                return rounded.formatted(format) + suffix
+            }
+            amount /= 1000
+        }
+        return "999T+"
     }
 }
 

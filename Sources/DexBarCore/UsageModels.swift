@@ -12,6 +12,35 @@ public enum UsageHealth: Int, Codable, Sendable {
     }
 }
 
+/// Only applies to general allowance readings that would display as full.
+enum GeneralLimitStatus: String, Codable, Sendable {
+    case unconfirmed
+    case ambiguous
+    case reached
+
+    var displayPercent: Double { self == .reached ? 100 : 99 }
+}
+
+/// A single entry identifies the blocking window. Multiple entries mean the
+/// service confirmed a general limit without saying which window hit it.
+struct GeneralLimitWindow: Codable, Equatable, Sendable {
+    let id: String
+    let minutes: Int
+    let reset: Date
+
+    init(_ window: UsageWindow) {
+        id = window.id
+        minutes = window.durationMinutes
+        reset = window.resetsAt
+    }
+
+    func matches(_ window: UsageWindow, at date: Date) -> Bool {
+        // Allow reset timestamp jitter without moving the original deadline each poll.
+        id == window.id && minutes == window.durationMinutes
+            && date < min(reset, window.resetsAt) && abs(reset.timeIntervalSince(window.resetsAt)) < 60
+    }
+}
+
 public struct UsageWindow: Identifiable, Equatable, Codable, Sendable {
     public let id: String
     public let bucketID: String
@@ -20,6 +49,8 @@ public struct UsageWindow: Identifiable, Equatable, Codable, Sendable {
     public let durationMinutes: Int
     public let resetsAt: Date
     public let rateLimitReachedType: String?
+    public let ordinaryUsageAllowed: Bool?
+    fileprivate var resolvedLimit: GeneralLimitStatus?
 
     public init(
         id: String,
@@ -28,7 +59,8 @@ public struct UsageWindow: Identifiable, Equatable, Codable, Sendable {
         usedPercent: Double,
         durationMinutes: Int,
         resetsAt: Date,
-        rateLimitReachedType: String? = nil
+        rateLimitReachedType: String? = nil,
+        ordinaryUsageAllowed: Bool? = nil
     ) {
         self.id = id
         self.bucketID = bucketID
@@ -37,10 +69,25 @@ public struct UsageWindow: Identifiable, Equatable, Codable, Sendable {
         self.durationMinutes = durationMinutes
         self.resetsAt = resetsAt
         self.rateLimitReachedType = rateLimitReachedType
+        self.ordinaryUsageAllowed = bucketID == "codex" ? ordinaryUsageAllowed : nil
     }
 
-    public var roundedPercent: Int { Int(usedPercent.rounded()) }
-    public var utilization: Double { min(max(usedPercent / 100, 0), 1) }
+    // Codex can report 100 while included usage is still available. Older
+    // servers may only supply the bucket's explicit rate-limit reason.
+    var generalLimitStatus: GeneralLimitStatus? {
+        guard bucketID == "codex", usedPercent.rounded() >= 100 else { return nil }
+        if let resolvedLimit { return resolvedLimit }
+        guard usedPercent >= 100 else { return .unconfirmed }
+        return reportsGeneralBlock ? .reached : .unconfirmed
+    }
+
+    fileprivate var reportsGeneralBlock: Bool {
+        if let ordinaryUsageAllowed { return !ordinaryUsageAllowed }
+        return rateLimitReachedType == "rate_limit_reached"
+    }
+    var displayPercent: Double { generalLimitStatus?.displayPercent ?? usedPercent }
+    public var roundedPercent: Int { Int(displayPercent.rounded()) }
+    public var utilization: Double { min(max(displayPercent / 100, 0), 1) }
     public var health: UsageHealth { .forPercent(usedPercent) }
     public var isActive: Bool { usedPercent > 0.000_1 || rateLimitReachedType != nil }
     public var isWeekly: Bool { durationMinutes >= 6 * 24 * 60 }
@@ -117,8 +164,9 @@ public struct ResetCreditExpiry: Equatable, Sendable {
 }
 
 public struct UsageSnapshot: Equatable, Sendable {
-    public let weekly: UsageWindow
-    public let supplementary: [UsageWindow]
+    public private(set) var weekly: UsageWindow
+    public private(set) var supplementary: [UsageWindow]
+    private(set) var generalLimitWindows: [GeneralLimitWindow] = []
     public let planType: String?
     public let serviceTier: UsageServiceTier?
     public let credits: UsageCredits?
@@ -160,6 +208,40 @@ public struct UsageSnapshot: Equatable, Sendable {
         }
         self.fetchedAt = fetchedAt
         self.accountID = accountID
+        resolveGeneralLimit(previous: [])
+    }
+
+    /// Permission and the reached reason belong to the whole Codex bucket.
+    /// Only a sole candidate (or an already confirmed one) earns the last point.
+    mutating func resolveGeneralLimit(previous: [GeneralLimitWindow]) {
+        let full = ([weekly] + supplementary).filter {
+            $0.bucketID == "codex" && $0.usedPercent >= 100 && $0.resetsAt > fetchedAt
+        }
+        generalLimitWindows = []
+        if !full.isEmpty, !full.contains(where: { $0.ordinaryUsageAllowed == true }) {
+            let matches = !previous.isEmpty && previous.allSatisfy { prior in
+                full.contains { prior.matches($0, at: fetchedAt) }
+            }
+            if matches {
+                generalLimitWindows = previous
+            } else if full.contains(where: \.reportsGeneralBlock) {
+                generalLimitWindows = full.map(GeneralLimitWindow.init)
+            }
+        }
+
+        let blockers = generalLimitWindows
+        func resolve(_ window: UsageWindow) -> UsageWindow {
+            var result = window
+            guard window.bucketID == "codex", window.usedPercent >= 100 else { return result }
+            if blockers.contains(where: { $0.id == window.id }) {
+                result.resolvedLimit = blockers.count == 1 ? .reached : .ambiguous
+            } else {
+                result.resolvedLimit = .unconfirmed
+            }
+            return result
+        }
+        weekly = resolve(weekly)
+        supplementary = supplementary.map(resolve)
     }
 
     /// The menu bar stays weekly unless a live supplementary window is genuinely more
@@ -169,8 +251,17 @@ public struct UsageSnapshot: Equatable, Sendable {
             if candidate.health.rawValue != current.health.rawValue {
                 return candidate.health.rawValue > current.health.rawValue ? candidate : current
             }
-            return candidate.usedPercent > current.usedPercent ? candidate : current
+            return candidate.displayPercent > current.displayPercent ? candidate : current
         }
+    }
+
+    public var isGeneralLimitAmbiguous: Bool { generalLimitWindows.count > 1 }
+
+    /// For an ambiguous block, show the next reset without promising renewal.
+    public var generalLimitResetWindow: UsageWindow? {
+        ([weekly] + supplementary)
+            .filter { $0.generalLimitStatus == .reached || $0.generalLimitStatus == .ambiguous }
+            .min { $0.resetsAt < $1.resetsAt }
     }
 
     public var worstPercent: Int {
@@ -283,6 +374,7 @@ struct AppServerResetCredits: Decodable {
 
 struct AppServerRateLimitsPayload: Decodable {
     let accountId: String?
+    let ordinaryUsageAllowed: Bool?
     let rateLimits: AppServerRateLimitBucket?
     let rateLimitsByLimitId: [String: AppServerRateLimitBucket]?
     let rateLimitResetCredits: AppServerResetCredits?
@@ -316,17 +408,17 @@ enum UsageMapper {
         now: Date
     ) throws -> UsageSnapshot {
         var buckets = payload.rateLimitsByLimitId ?? [:]
-        if buckets.isEmpty, let single = payload.rateLimits {
+        if let single = payload.rateLimits, buckets[single.limitId] == nil {
             buckets[single.limitId] = single
         }
         guard !buckets.isEmpty else { throw UsageMappingError.noRateLimits }
 
         let general: AppServerRateLimitBucket = buckets["codex"]
-            ?? payload.rateLimits
+            ?? payload.rateLimits.flatMap { buckets[$0.limitId] }
             ?? buckets.sorted(by: { $0.key < $1.key }).first!.value
 
-        let all = buckets.values.flatMap(Self.windows)
-        let generalWindows = Self.windows(general)
+        let all = buckets.values.flatMap { windows($0, ordinaryUsageAllowed: payload.ordinaryUsageAllowed) }
+        let generalWindows = all.filter { $0.bucketID == general.limitId }
         guard let weekly = generalWindows.max(by: { $0.durationMinutes < $1.durationMinutes })
                 ?? all.max(by: { $0.durationMinutes < $1.durationMinutes }) else {
             throw UsageMappingError.noRateLimits
@@ -371,7 +463,7 @@ enum UsageMapper {
         )
     }
 
-    private static func windows(_ bucket: AppServerRateLimitBucket) -> [UsageWindow] {
+    private static func windows(_ bucket: AppServerRateLimitBucket, ordinaryUsageAllowed: Bool?) -> [UsageWindow] {
         let name = bucket.limitName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = (name?.isEmpty == false ? name! : humanize(bucket.limitId))
         return [("primary", bucket.primary), ("secondary", bucket.secondary)].compactMap { position, raw in
@@ -383,7 +475,8 @@ enum UsageMapper {
                     usedPercent: $0.usedPercent,
                     durationMinutes: $0.windowDurationMins,
                     resetsAt: Date(timeIntervalSince1970: TimeInterval($0.resetsAt)),
-                    rateLimitReachedType: bucket.rateLimitReachedType
+                    rateLimitReachedType: bucket.rateLimitReachedType,
+                    ordinaryUsageAllowed: ordinaryUsageAllowed
                 )
             }
         }

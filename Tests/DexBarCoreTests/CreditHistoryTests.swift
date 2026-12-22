@@ -31,7 +31,7 @@ final class CreditHistoryTests: XCTestCase {
     func testBalanceFormattingUsesExactlyTwoDecimalsAndValidatesInput() {
         let en = Locale(identifier: "en_US")
         for (input, expected) in [("62500.0000000000", "62,500.00"), ("1234.56789", "1,234.57"),
-                                  ("1.005", "1.01"), ("0.00000", "0.00"), ("0.004", "0.00")] {
+                                  ("1.005", "1.01"), ("0.00000", "0.00"), ("0.004", "<0.01")] {
             XCTAssertEqual(UsageCredits(hasCredits: true, unlimited: false, balance: input).displayBalance(locale: en), expected)
         }
         XCTAssertEqual(CreditBalance.formatted(Decimal(string: "1234.56")!, locale: Locale(identifier: "de_DE")), "1.234,56")
@@ -39,6 +39,29 @@ final class CreditHistoryTests: XCTestCase {
         XCTAssertFalse(UsageCredits(hasCredits: false, unlimited: false, balance: "0.000000").isWorthShowing)
         XCTAssertEqual(UsageCredits(hasCredits: true, unlimited: true, balance: nil).displayBalance(), "Unlimited")
         XCTAssertEqual(UsageCredits(hasCredits: true, unlimited: false, balance: nil).displayBalance(), "Available")
+    }
+
+    func testCompactBalanceRoundsSmallValuesAndTruncatesLargerOnes() throws {
+        let en = Locale(identifier: "en_US")
+        for (input, expected) in [
+            ("0", "0"), ("0.001", "<0.01"), ("0.009", "<0.01"), ("0.01", "0.01"),
+            ("0.019", "0.02"), ("1.005", "1.01"), ("1.999", "2"), ("9.999", "10"),
+            ("10.09", "10"), ("1999.99", "1.99k"),
+            ("42.89", "42.8"), ("999.999", "999"), ("1000", "1k"), ("1500", "1.5k"),
+            ("62123.456789", "62.1k"), ("999999.99999999999999", "999k"),
+            ("1000000", "1M"), ("1239999999", "1.23B"), ("999999999999999", "999T"),
+            ("1000000000000000", "999T+")
+        ] {
+            let value = try XCTUnwrap(CreditBalance.parse(input))
+            XCTAssertEqual(CreditBalance.compact(value, locale: en), expected, input)
+        }
+    }
+
+    func testCompactBalanceUsesLocalizedDecimalSeparator() {
+        let de = Locale(identifier: "de_DE")
+        XCTAssertEqual(CreditBalance.compact(62123, locale: de), "62,1k")
+        XCTAssertEqual(CreditBalance.compact(Decimal(1) / 1000, locale: de), "<0,01")
+        XCTAssertEqual(CreditBalance.formatted(Decimal(1) / 1000, locale: de), "<0,01")
     }
 
     func testSteadySpendingForecastAndMaturity() throws {

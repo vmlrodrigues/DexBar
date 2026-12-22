@@ -33,56 +33,46 @@ final class StatusItemController {
             return "\(tooltip)\n\(marker)"
         }
 
-        func plain(_ text: String, health: UsageHealth, tooltip: String?) {
-            let tooltip = developmentTooltip(tooltip)
-            let key = "plain|\(text)|\(health.rawValue)|\(tooltip ?? "")|\(CurrentBuild.channel.rawValue)"
+        func display(_ text: String, health: UsageHealth, tooltip: String?, reading: MenuBarReading? = nil) {
+            let symbol = reading?.symbol ?? StatusSymbolPolicy.symbolName(channel: CurrentBuild.channel, isWeekly: nil)
+            let lines = [reading?.detail, tooltip].compactMap { $0 }
+            let tooltip = developmentTooltip(lines.isEmpty ? nil : lines.joined(separator: "\n"))
+            let key = "\(symbol ?? "")|\(text)|\(health.rawValue)|\(tooltip ?? "")"
             guard key != lastKey else { return }
             lastKey = key
             button.image = nil
-            button.attributedTitle = attributedPlainStatus(text, health: health)
+            button.attributedTitle = attributedStatus(text, symbol: symbol, health: health)
             button.toolTip = tooltip
+            var label = reading?.detail?.replacingOccurrences(of: "\n", with: ", ") ?? text
+            if case .stale = model.state { label = "Stale reading, " + label }
             button.setAccessibilityLabel(
-                "DexBar\(CurrentBuild.isDevelopment ? " development" : ""), \(text)"
+                "DexBar\(CurrentBuild.isDevelopment ? " development" : ""), \(label)"
             )
         }
 
         switch model.state {
         case .loading where model.snapshot == nil:
-            plain("…", health: .normal, tooltip: "Checking Codex usage")
+            display("…", health: .normal, tooltip: "Checking Codex usage")
         case .needsAuthentication:
-            plain("Sign in", health: .critical, tooltip: "Codex needs you to sign in again")
+            display("Sign in", health: .critical, tooltip: "Codex needs you to sign in again")
         case .cliUnavailable:
-            plain("No Codex", health: .warning, tooltip: "Codex CLI was not found")
+            display("No Codex", health: .warning, tooltip: "Codex CLI was not found")
         case .failed(let message) where model.snapshot == nil:
-            plain("—", health: .warning, tooltip: message)
+            display("—", health: .warning, tooltip: message)
         default:
             guard let snapshot = model.snapshot else {
-                plain("—", health: .warning, tooltip: nil)
+                display("—", health: .warning, tooltip: nil)
                 return
             }
-            let window = snapshot.preferredMenuWindow
+            let reading = MenuBarReading(snapshot: snapshot, creditForecast: model.creditForecast,
+                                         format: Preferences.shared.barFormat, now: now, channel: CurrentBuild.channel)
             var suffix = ""
             var tooltip = "Updated \(shortDuration(now.timeIntervalSince(snapshot.fetchedAt))) ago"
             if case .stale(let message) = model.state {
                 suffix = " •"
                 tooltip = "Stale: \(message)"
             }
-            tooltip = developmentTooltip(tooltip) ?? tooltip
-            let formatted = formatWindow(window, format: Preferences.shared.barFormat, now: now)
-            let key = "\(window.id)|\(window.roundedPercent)|\(Int(window.resetsAt.timeIntervalSince(now) / 60))|\(Preferences.shared.barFormat.rawValue)|\(suffix)|\(tooltip)|\(CurrentBuild.channel.rawValue)"
-            guard key != lastKey else { return }
-            lastKey = key
-            button.image = nil
-            button.attributedTitle = attributedStatus(
-                window: window,
-                format: Preferences.shared.barFormat,
-                now: now,
-                suffix: suffix
-            )
-            button.toolTip = tooltip
-            button.setAccessibilityLabel(
-                "DexBar\(CurrentBuild.isDevelopment ? " development" : ""), \(formatted)\(suffix)"
-            )
+            display(reading.text + suffix, health: reading.health, tooltip: tooltip, reading: reading)
         }
     }
 }

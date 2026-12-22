@@ -4,6 +4,7 @@ import Foundation
 /// calendar replay never run on the application's main actor.
 public actor UsageHistoryWorker {
     public struct Result: Sendable {
+        public let snapshot: UsageSnapshot
         public let windows: [UsageHistoryWindow]
         public let persistenceError: String?
         public let creditForecast: CreditForecast
@@ -52,16 +53,16 @@ public actor UsageHistoryWorker {
             generation = requestedGeneration
         }
         if let requestedGeneration, requestedGeneration < generation {
-            return Result(windows: store.windows(for: snapshot.weekly.id, calendar: calendar),
+            return Result(snapshot: snapshot, windows: store.windows(for: snapshot.weekly.id, calendar: calendar),
                           persistenceError: persistenceError, creditForecast: resolvedCredits().forecast,
                           weeklyProjection: nil)
         }
         store.backfill(samples: projectionSamples, for: snapshot.weekly)
-        store.record(snapshot)
-        resolvedCredits().record(snapshot)
-        return Result(windows: store.windows(for: snapshot.weekly.id, calendar: calendar),
+        let resolved = store.recordAndResolve(snapshot)
+        resolvedCredits().record(resolved)
+        return Result(snapshot: resolved, windows: store.windows(for: resolved.weekly.id, calendar: calendar),
                       persistenceError: persistenceError, creditForecast: resolvedCredits().forecast,
-                      weeklyProjection: store.weeklyProjection(for: snapshot))
+                      weeklyProjection: store.weeklyProjection(for: resolved))
     }
 
     public func presentation(for windowID: String, calendar: Calendar,

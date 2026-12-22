@@ -29,7 +29,7 @@ public struct DailyUsageRecord: Codable, Equatable, Identifiable, Sendable {
     public var startingPercent: Double?
     public var endingPercent: Double?
     /// Peak used only for daily attribution during a correction. endingPercent
-    /// remains the actual last reading; neither value replaces persisted samples.
+    /// remains the last displayed reading. Both leave persisted samples intact.
     public var attributedEndingPercent: Double?
     public var firstObservedAt: Date?
     public var lastObservedAt: Date?
@@ -216,14 +216,15 @@ final class UsageHistoryAccumulator {
 
     func append(_ reading: UsageHistoryReading) {
         let previous = document.latestObservations.first { $0.windowID == reading.windowID }
+        let displayed = reading.generalLimitStatus?.displayPercent ?? reading.usedPercent
         // A tolerated correction must not erase a day's baseline or count the
         // rebound again after midnight. Raw readings remain unchanged in the store;
         // daily attribution uses the highest cumulative reading within this cycle.
         let attributedPercent: Double
         if let previous, previous.effectiveCycleStart == reading.cycleStartedAt {
-            attributedPercent = max(previous.usedPercent, reading.usedPercent)
+            attributedPercent = max(previous.usedPercent, displayed)
         } else {
-            attributedPercent = reading.usedPercent
+            attributedPercent = displayed
         }
         let observation = Observation(
             windowID: reading.windowID, timestamp: reading.timestamp,
@@ -238,7 +239,8 @@ final class UsageHistoryAccumulator {
             // An unchanged reset schedule gives a time interval, not an exact
             // reset instant. If both ends fall on this local day, its entire new
             // allowance consumption still belongs to the day.
-            let resetKnownToday = calendar.isDate(reading.cycleStartedAt, inSameDayAs: reading.timestamp)
+            let resetKnownToday = reading.startsNewScope != true
+                && calendar.isDate(reading.cycleStartedAt, inSameDayAs: reading.timestamp)
                 && (reading.cycleStartKnown || previous.map {
                     calendar.isDate($0.timestamp, inSameDayAs: reading.timestamp)
                 } == true)
@@ -247,8 +249,8 @@ final class UsageHistoryAccumulator {
         if let index = recordIndex(windowID: reading.windowID, cycleStartedAt: reading.cycleStartedAt,
                                    dayStart: calendar.startOfDay(for: reading.timestamp),
                                    timeZoneIdentifier: calendar.timeZone.identifier) {
-            document.days[index].endingPercent = reading.usedPercent
-            document.days[index].attributedEndingPercent = attributedPercent > reading.usedPercent ? attributedPercent : nil
+            document.days[index].endingPercent = displayed
+            document.days[index].attributedEndingPercent = attributedPercent > displayed ? attributedPercent : nil
         }
         document.latestObservations.removeAll { $0.windowID == reading.windowID }
         document.latestObservations.append(observation)
@@ -452,8 +454,8 @@ final class UsageHistoryAccumulator {
     ) -> Int? {
         document.days.firstIndex {
             $0.windowID == windowID
-                && abs($0.effectiveWindowStart.timeIntervalSince(cycleStartedAt))
-                    < UsageHistoryConstants.resetTolerance
+                && ($0.windowStartedAt.map { $0 == cycleStartedAt }
+                    ?? (abs($0.effectiveWindowStart.timeIntervalSince(cycleStartedAt)) < UsageHistoryConstants.resetTolerance))
                 && $0.dayStart == dayStart
                 && $0.timeZoneIdentifier == timeZoneIdentifier
         }
@@ -462,9 +464,7 @@ final class UsageHistoryAccumulator {
     private func updateCycleMetadata(for observation: Observation) {
         for index in document.days.indices where
             document.days[index].windowID == observation.windowID
-                && abs(document.days[index].effectiveWindowStart.timeIntervalSince(
-                    observation.effectiveCycleStart
-                )) < UsageHistoryConstants.resetTolerance {
+                && document.days[index].effectiveWindowStart == observation.effectiveCycleStart {
             document.days[index].windowStartedAt = observation.effectiveCycleStart
             document.days[index].windowResetsAt = observation.resetsAt
             document.days[index].windowDurationMinutes = observation.durationMinutes

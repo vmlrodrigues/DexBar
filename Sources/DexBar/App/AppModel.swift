@@ -128,14 +128,15 @@ final class AppModel: ObservableObject {
 
     private func refreshUsage() async {
         do {
-            let fresh = try await fetchUsage()
+            let reading = try await fetchUsage()
             isPreparingReading = true
             historyRevision += 1
             var revision = historyRevision
             let generation = historyGeneration
-            let samples = projectionStore.recordedSamples(for: fresh.weekly.id)
-            let result = await historyWorker.update(fresh,
+            let samples = projectionStore.recordedSamples(for: reading.weekly.id)
+            let result = await historyWorker.update(reading,
                 projectionSamples: samples, calendar: Calendar.current, generation: generation)
+            let fresh = result.snapshot
             var windows = result.windows
             while historyGeneration == generation, historyRevision != revision {
                 revision = historyRevision
@@ -151,10 +152,11 @@ final class AppModel: ObservableObject {
                     state: result.persistenceError.map(LoadState.stale) ?? .ok)
             } else {
                 // Clear History superseded the derived data, but the usage reading is valid.
-                presentation = Presentation(snapshot: fresh, state: historyClearError.map(LoadState.stale) ?? .ok)
+                presentation = Presentation(snapshot: reading, state: historyClearError.map(LoadState.stale) ?? .ok)
             }
-            notifier.evaluate(snapshot: fresh, projection: weeklyProjection)
-            await notifier.evaluateResetCreditReminders(snapshot: fresh)
+            let current = historyGeneration == generation ? fresh : reading
+            notifier.evaluate(snapshot: current, projection: weeklyProjection)
+            await notifier.evaluateResetCreditReminders(snapshot: current)
         } catch let error as CodexClientError {
             switch error {
             case .cliUnavailable:
